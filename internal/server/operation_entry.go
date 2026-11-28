@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -83,12 +85,6 @@ func (t *operationMap) cancel(e *operationEntry) error {
 	return err
 }
 
-func (t *operationMap) attachEnded(e *operationEntry, att *attachment) {
-	if e.attachEnded(att) {
-		t.remove(e)
-	}
-}
-
 // finish records the outcome and keeps the entry for the finished lease.
 func (t *operationMap) finish(e *operationEntry, instance *secrets.Instance, err error) {
 	e.finish(instance, err)
@@ -123,10 +119,11 @@ const (
 // record, the attaches, and the run.
 //
 // It stays pending until start, then started until it finishes completed or
-// failed. Cancel, a dropped attach before start, or the lease expiring
-// closes it. pending, completed, and failed expire. started does not.
+// failed. Cancel, a failed attach upgrade, or the lease expiring closes it.
+// pending, completed, and failed expire. started does not.
 //
-// Lock mu around transitions. Don't call out while holding it.
+// Lock mu around transitions. Don't call out while holding it, except to
+// claimAttach's take.
 type operationEntry struct {
 	params    executor.OperationParameters
 	leases    operationLeases
@@ -185,7 +182,7 @@ func (e *operationEntry) fileGroups() command.FileGroups {
 			continue
 		}
 		seen[att] = struct{}{}
-		groups = append(groups, command.FileGroup{Fds: att.fds, Mode: att.mode, File: att.process})
+		groups = append(groups, command.FileGroup{Fds: att.fds, Mode: att.mode, File: att.conn})
 	}
 	return groups
 }
@@ -230,14 +227,22 @@ func (e *operationEntry) wait(ctx context.Context, d time.Duration) {
 	}
 }
 
+// attachment is one open file for one or more descriptors: the connection
+// that carries it, and what the process does with it. Process gives the
+// script a pipe or terminal for the connection.
+type attachment struct {
+	fds  []int
+	mode command.FileMode
+	conn net.Conn
+}
+
 func (e *operationEntry) closeAttachments() {
 	seen := map[*attachment]struct{}{}
 	for _, att := range e.byFd {
-		if _, ok := seen[att]; ok {
-			continue
+		if _, ok := seen[att]; !ok {
+			seen[att] = struct{}{}
+			_ = att.conn.Close()
 		}
-		seen[att] = struct{}{}
-		att.close()
 	}
 }
 
@@ -245,33 +250,59 @@ func (e *operationEntry) conflict() error {
 	return NewErrorResponse(http.StatusConflict, fmt.Errorf("operation already %s", e.state))
 }
 
-// claimAttach opens the file for these descriptors. Each descriptor once,
-// and only one ctty. Pending only.
-func (e *operationEntry) claimAttach(principal string, fds []int, mode command.FileMode) (*attachment, error) {
+// errAttachUpgrade means the connection was recorded and the 101 failed.
+// The caller cancels the operation.
+var errAttachUpgrade = errors.New("attach upgrade failed")
+
+// claimAttach takes a connection as the file for these descriptors, then
+// tells the client the upgrade succeeded. Each descriptor once, and only
+// one ctty. Pending only. take runs under the lock after the checks, so a
+// start that waits for the lock includes the attachment; take must not
+// block on the network. accept runs after the lock is released. Nothing
+// reads the connection before start, so bytes the client sends early
+// reach the process.
+//
+// An error before the connection is taken leaves the response writable.
+// errAttachUpgrade means it was recorded and the 101 failed; the caller
+// cancels the operation.
+func (e *operationEntry) claimAttach(principal string, fds []int, mode command.FileMode, take func() (upgrade, error)) error {
+	u, err := e.recordAttach(principal, fds, mode, take)
+	if err != nil {
+		return err
+	}
+	if err := u.accept(); err != nil {
+		return fmt.Errorf("%w: %w", errAttachUpgrade, err)
+	}
+	return nil
+}
+
+// recordAttach checks the claim and records the taken connection.
+func (e *operationEntry) recordAttach(principal string, fds []int, mode command.FileMode, take func() (upgrade, error)) (upgrade, error) {
 	if e.createdBy() != principal {
-		return nil, NewErrorResponse(http.StatusForbidden, fmt.Errorf("operation not created by this principal"))
+		return upgrade{}, NewErrorResponse(http.StatusForbidden, fmt.Errorf("operation not created by this principal"))
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	switch e.state {
 	case operationClosed:
-		return nil, errNoOperation
+		return upgrade{}, errNoOperation
 	case operationPending:
 	default:
-		return nil, e.conflict()
+		return upgrade{}, e.conflict()
 	}
 	for _, fd := range fds {
 		if e.byFd[fd] != nil {
-			return nil, NewErrorResponse(http.StatusConflict, fmt.Errorf("fd %d already attached", fd))
+			return upgrade{}, NewErrorResponse(http.StatusConflict, fmt.Errorf("fd %d already attached", fd))
 		}
 	}
 	if mode == command.Ctty && e.ctty != command.NoTty {
-		return nil, NewErrorResponse(http.StatusConflict, fmt.Errorf("controlling terminal already attached"))
+		return upgrade{}, NewErrorResponse(http.StatusConflict, fmt.Errorf("controlling terminal already attached"))
 	}
-	att, err := newAttachment(fds, mode)
+	u, err := take()
 	if err != nil {
-		return nil, NewErrorResponse(http.StatusInternalServerError, err)
+		return upgrade{}, err
 	}
+	att := &attachment{fds: fds, mode: mode, conn: u.Conn}
 	if e.byFd == nil {
 		e.byFd = make(map[int]*attachment)
 	}
@@ -281,7 +312,7 @@ func (e *operationEntry) claimAttach(principal string, fds []int, mode command.F
 	if mode == command.Ctty {
 		e.ctty = fds[0]
 	}
-	return att, nil
+	return u, nil
 }
 
 // start moves pending to started. Descriptors that were not attached stay
@@ -356,24 +387,6 @@ func (e *operationEntry) cancel() (err error, closed bool) {
 	default:
 		return e.conflict(), false
 	}
-}
-
-// attachEnded handles a copy finishing. Before start, that drops the
-// operation. While running, EOF on a file the process only reads is fine.
-// Losing one it writes cancels the run.
-func (e *operationEntry) attachEnded(att *attachment) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	switch e.state {
-	case operationPending:
-		e.closeLocked()
-		return true
-	case operationStarted:
-		if att.mode.Writes() {
-			e.cancelRun()
-		}
-	}
-	return false
 }
 
 // expire closes the entry if it is still in the state the lease was for.

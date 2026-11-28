@@ -269,6 +269,45 @@ func (s *Controller) getOperation(w http.ResponseWriter, r *http.Request) {
 	writeResult(w, snapshot, http.StatusOK)
 }
 
+func (s *Controller) attachOperation(w http.ResponseWriter, r *http.Request) {
+	if !connectionUpgrade(r, AttachUpgradeProtocol) {
+		writeError(w, NewErrorResponse(http.StatusUpgradeRequired, fmt.Errorf("connection upgrade required")))
+		return
+	}
+
+	var request AttachRequest
+	if err := readBody(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := request.Validate(); err != nil {
+		writeError(w, NewErrorResponse(http.StatusBadRequest, err))
+		return
+	}
+
+	identity := identityFromContext(r.Context())
+	if identity == nil {
+		writeError(w, NewErrorResponse(http.StatusUnauthorized, fmt.Errorf("identity not found in context")))
+		return
+	}
+
+	entry, err := s.operations.get(r.PathValue("operationId"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	err = entry.claimAttach(identity.Principal.GetName(), request.Fds, request.Mode, func() (upgrade, error) {
+		return takeUpgrade(w)
+	})
+	if errors.Is(err, errAttachUpgrade) {
+		_ = s.operations.cancel(entry)
+		return
+	}
+	if err != nil {
+		writeError(w, err)
+	}
+}
+
 func (s *Controller) startOperation(w http.ResponseWriter, r *http.Request) {
 	entry, ok := s.operationForCreator(w, r)
 	if !ok {

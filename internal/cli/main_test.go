@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,13 +16,19 @@ import (
 //   - SECRET_AGENT_TEST_INTERRUPT=1 runs interruptContext and then ignores everything.
 func TestMain(m *testing.M) {
 	if _, ok := os.LookupEnv("SECRET_AGENT_TEST_FILES"); ok {
-		broker, err := command.OpenBroker([]*os.File{os.Stdin, os.Stdout, os.Stderr})
+		terminals, err := command.OpenTerminals([]*os.File{os.Stdin, os.Stdout, os.Stderr})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Printf("tty=%d\n", broker.Files().Tty)
-		broker.Close()
+		tty := command.NoTty
+		for _, group := range terminals.Groups {
+			if group.Mode == command.Ctty {
+				tty = slices.Min(group.Fds)
+			}
+		}
+		terminals.Close()
+		fmt.Printf("tty=%d\n", tty)
 		os.Exit(0)
 	}
 	switch {

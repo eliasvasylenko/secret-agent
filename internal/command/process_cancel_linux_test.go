@@ -27,7 +27,7 @@ func TestProcess_cancelKillsTheWholeProcessGroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- cmd.Process(ctx, files, Environment{}) }()
+	go func() { done <- cmd.Process(ctx, fileGroups(t, files), Environment{}) }()
 
 	pid := waitForPID(t, pidFile)
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
@@ -61,7 +61,7 @@ func TestProcess_runsInANewSession(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = devnull.Close() })
 	files := Files{Fds: []*os.File{devnull, devnull, devnull}, Tty: NoTty}
-	if err := cmd.Process(context.Background(), files, Environment{}); err != nil {
+	if err := cmd.Process(context.Background(), fileGroups(t, files), Environment{}); err != nil {
 		t.Fatalf("Process: %v", err)
 	}
 	data, err := os.ReadFile(out)

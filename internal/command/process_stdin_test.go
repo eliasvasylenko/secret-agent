@@ -17,6 +17,15 @@ func devNull(t *testing.T) *os.File {
 	return f
 }
 
+func fileGroups(t *testing.T, files Files) FileGroups {
+	t.Helper()
+	groups, err := GroupFiles(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return groups
+}
+
 func TestProcess_returnsWhenChildExitsWithoutReadingStdin(t *testing.T) {
 	out := t.TempDir() + "/out"
 	r, w, err := os.Pipe()
@@ -30,7 +39,7 @@ func TestProcess_returnsWhenChildExitsWithoutReadingStdin(t *testing.T) {
 	cmd := New("echo ok > "+out, nil, "")
 
 	done := make(chan error, 1)
-	go func() { done <- cmd.Process(context.Background(), files, Environment{}) }()
+	go func() { done <- cmd.Process(context.Background(), fileGroups(t, files), Environment{}) }()
 
 	select {
 	case err := <-done:
@@ -64,7 +73,7 @@ func TestProcess_stillStreamsStdinWhileChildRuns(t *testing.T) {
 
 	files := Files{Fds: []*os.File{r, devNull(t), devNull(t)}, Tty: NoTty}
 	cmd := New(`read -r line; test "$line" = payload`, nil, "")
-	if err := cmd.Process(context.Background(), files, Environment{}); err != nil {
+	if err := cmd.Process(context.Background(), fileGroups(t, files), Environment{}); err != nil {
 		t.Fatalf("Process: %v", err)
 	}
 }
@@ -84,7 +93,7 @@ func TestProcess_extraFileDescriptor(t *testing.T) {
 
 	files := Files{Fds: []*os.File{devNull(t), devNull(t), devNull(t), nil, nil, r}, Tty: NoTty}
 	cmd := New(`read -r line <&5; test "$line" = payload`, nil, "")
-	if err := cmd.Process(context.Background(), files, Environment{}); err != nil {
+	if err := cmd.Process(context.Background(), fileGroups(t, files), Environment{}); err != nil {
 		t.Fatalf("Process: %v", err)
 	}
 }

@@ -1,7 +1,9 @@
 package command
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 
@@ -9,25 +11,31 @@ import (
 )
 
 // FileGroup is one open file and every descriptor that refers to it.
+// File is the caller's end: a non-terminal *os.File the process is given
+// as it is, or a stream Process copies through a pipe or terminal of its
+// own.
 type FileGroup struct {
 	Fds  []int
 	Mode FileMode
-	File *os.File
+	File io.ReadWriter
 }
 
 // FileGroups is the attach list: one FileGroup per open file.
 type FileGroups []FileGroup
 
 // GroupFiles groups a dup into one FileGroup and leaves a second open as
-// its own. Nil slots are skipped. A read-write file is an error.
-// Files.Tty turns a tty group into ctty.
+// its own. Nil slots are skipped. A read-write non-terminal keeps an
+// empty Mode. Files.Tty turns a tty group into ctty.
 func GroupFiles(files Files) (FileGroups, error) {
 	groups, err := groupByOpenFile(files.Fds)
 	if err != nil {
 		return nil, err
 	}
 	for i := range groups {
-		mode, err := LocalMode(groups[i].File)
+		mode, err := LocalMode(groups[i].File.(*os.File))
+		if errors.Is(err, errReadWriteFile) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("fd %d: %w", minFd(groups[i].Fds), err)
 		}
@@ -66,37 +74,6 @@ func groupByOpenFile(fds []*os.File) (FileGroups, error) {
 		groups = append(groups, FileGroup{Fds: []int{entry.fd}, File: entry.file})
 	}
 	return groups, nil
-}
-
-func (g FileGroups) Files() Files {
-	last := -1
-	tty := NoTty
-	for _, group := range g {
-		for _, fd := range group.Fds {
-			if fd > last {
-				last = fd
-			}
-		}
-		if group.Mode == Ctty && len(group.Fds) > 0 {
-			fd := minFd(group.Fds)
-			if tty == NoTty || fd < tty {
-				tty = fd
-			}
-		}
-	}
-	files := Files{Tty: tty}
-	if last < 0 {
-		return files
-	}
-	files.Fds = make([]*os.File, last+1)
-	for _, group := range g {
-		for _, fd := range group.Fds {
-			if fd >= 0 {
-				files.Fds[fd] = group.File
-			}
-		}
-	}
-	return files
 }
 
 func minFd(fds []int) int {

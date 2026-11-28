@@ -228,7 +228,7 @@ func (r *Repository) getActiveInstance(ctx context.Context, secretId string) (*s
 	return instance, err
 }
 
-func (st *secretState) startCreateOperation(ctx context.Context, parameters executor.OperationParameters, proposer backend.Proposer, stdio command.Files) (*secrets.Instance, backend.Handle, error) {
+func (st *secretState) startCreateOperation(ctx context.Context, parameters executor.OperationParameters, proposer backend.Proposer, stdio command.FileGroups) (*secrets.Instance, backend.Handle, error) {
 	if err := reasonTooLong(parameters, st.maxReasonLen); err != nil {
 		return nil, nil, err
 	}
@@ -280,7 +280,7 @@ func (st *secretState) startCreateOperation(ctx context.Context, parameters exec
 	return instance, handle, nil
 }
 
-func (st *secretState) startUpdateOperation(ctx context.Context, instanceId string, operationName secrets.OperationName, parameters executor.OperationParameters, proposer backend.Proposer, stdio command.Files) (*secrets.Instance, backend.Handle, error) {
+func (st *secretState) startUpdateOperation(ctx context.Context, instanceId string, operationName secrets.OperationName, parameters executor.OperationParameters, proposer backend.Proposer, stdio command.FileGroups) (*secrets.Instance, backend.Handle, error) {
 	if err := reasonTooLong(parameters, st.maxReasonLen); err != nil {
 		return nil, nil, err
 	}
@@ -386,7 +386,7 @@ func (st *secretState) startUpdateOperation(ctx context.Context, instanceId stri
 	return instance, handle, nil
 }
 
-func (st *secretState) launch(lock *instanceLock, instance *secrets.Instance, operation secrets.Operation, parameters executor.OperationParameters, proposer backend.Proposer, stdio command.Files) *opHandle {
+func (st *secretState) launch(lock *instanceLock, instance *secrets.Instance, operation secrets.Operation, parameters executor.OperationParameters, proposer backend.Proposer, stdio command.FileGroups) *opHandle {
 	execCtx, execCancel := context.WithCancel(context.Background())
 	h := &opHandle{
 		done:       make(chan struct{}),
@@ -583,7 +583,7 @@ func updateInstance(ctx context.Context, tx *sql.Tx, secretId, instanceId string
 	return operation, revision, err
 }
 
-func completeOperation(ctx context.Context, db *sql.DB, secretId string, instance *secrets.Instance, operation secrets.Operation, parameters executor.OperationParameters, stdio command.Files) (*secrets.Instance, error) {
+func completeOperation(ctx context.Context, db *sql.DB, secretId string, instance *secrets.Instance, operation secrets.Operation, parameters executor.OperationParameters, stdio command.FileGroups) (*secrets.Instance, error) {
 	processErr := executor.Execute(ctx, &instance.Secret, operation.Name, stdio, parameters, operation.InstanceId)
 
 	// Persist terminal state with a fresh ctx: execute ctx may already be canceled (Handle.Cancel).

@@ -60,9 +60,9 @@ func TestCLI_ctrlCStopsTheScriptAndItsChildren(t *testing.T) {
 	}
 }
 
-// The broker gives the script a PTY whose slave is Files.Tty, for both
-// local sqlite and HTTP (the address is unused; grouping happens first).
-func TestCLI_files_marksOperatorPty(t *testing.T) {
+// The operator's terminal is the ctty group, for both local sqlite and
+// HTTP (the address is unused; grouping happens first).
+func TestCLI_files_marksOperatorTerminal(t *testing.T) {
 	for _, addr := range []string{"", "unix://x"} {
 		run := startOnPTYEnv(t, []string{"SECRET_AGENT_TEST_FILES=" + addr})
 		status := run.wait(t, 5*time.Second)
@@ -239,8 +239,8 @@ func TestCLI_otherTtySettingsUnchanged(t *testing.T) {
 	if status.ExitStatus() != 0 || status.Signaled() {
 		t.Fatalf("create failed: %v\n%s", status, &termOut)
 	}
-	if !strings.Contains(termOut.String(), "stdout-pipe") {
-		t.Fatalf("script stdout was a terminal\n%s", &termOut)
+	if !strings.Contains(termOut.String(), "stdout-tty") {
+		t.Fatalf("script stdout was not a terminal\n%s", &termOut)
 	}
 	after, err := unix.IoctlGetTermios(int(otherMaster.Fd()), unix.TCGETS)
 	if err != nil {

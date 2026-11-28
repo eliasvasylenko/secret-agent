@@ -126,30 +126,31 @@ func (c *CLI) Run(ctx context.Context) error {
 	return err
 }
 
-// operate opens the broker and runs one script command on its file groups.
-// Scripts run in their own session, so the terminal's Ctrl-C does not reach
-// them. The first signal cancels ctx. A second restores the terminal, then
-// raises the default action. The broker is closed before operate returns.
+// operate opens the terminals and runs one script command on their file
+// groups. Scripts run in their own session, so the terminal's Ctrl-C does
+// not reach them. The first signal cancels ctx. A second restores the
+// terminals, then raises the default action. The terminals are restored
+// before operate returns.
 func (c *CLI) operate(ctx context.Context) (*secrets.Instance, error) {
-	broker, err := command.OpenBroker([]*os.File{os.Stdin, os.Stdout, os.Stderr})
+	terminals, err := command.OpenTerminals([]*os.File{os.Stdin, os.Stdout, os.Stderr})
 	if err != nil {
 		return nil, err
 	}
-	defer broker.Close()
-	ctx, stop := interruptContext(ctx, broker.Close)
+	defer terminals.Close()
+	ctx, stop := interruptContext(ctx, terminals.Close)
 	defer stop()
 
 	switch c.ctx.Command() {
 	case "create <secret-id>":
-		return ops.Create(ctx, c.agent.Runner(c.Create.SecretID), c.Create.parameters(), noopProposer{}, broker.Groups)
+		return ops.Create(ctx, c.agent.Runner(c.Create.SecretID), c.Create.parameters(), noopProposer{}, terminals.Groups)
 	case "destroy <secret-id> <instance-id>":
-		return ops.Destroy(ctx, c.agent.Runner(c.Destroy.SecretID), c.Destroy.InstanceID, c.Destroy.parameters(), noopProposer{}, broker.Groups)
+		return ops.Destroy(ctx, c.agent.Runner(c.Destroy.SecretID), c.Destroy.InstanceID, c.Destroy.parameters(), noopProposer{}, terminals.Groups)
 	case "activate <secret-id> <instance-id>":
-		return ops.Activate(ctx, c.agent.Runner(c.Activate.SecretID), c.Activate.InstanceID, c.Activate.parameters(), noopProposer{}, broker.Groups)
+		return ops.Activate(ctx, c.agent.Runner(c.Activate.SecretID), c.Activate.InstanceID, c.Activate.parameters(), noopProposer{}, terminals.Groups)
 	case "deactivate <secret-id> <instance-id>":
-		return ops.Deactivate(ctx, c.agent.Runner(c.Deactivate.SecretID), c.Deactivate.InstanceID, c.Deactivate.parameters(), noopProposer{}, broker.Groups)
+		return ops.Deactivate(ctx, c.agent.Runner(c.Deactivate.SecretID), c.Deactivate.InstanceID, c.Deactivate.parameters(), noopProposer{}, terminals.Groups)
 	case "test <secret-id> <instance-id>":
-		return ops.Test(ctx, c.agent.Runner(c.Test.SecretID), c.Test.InstanceID, c.Test.parameters(), noopProposer{}, broker.Groups)
+		return ops.Test(ctx, c.agent.Runner(c.Test.SecretID), c.Test.InstanceID, c.Test.parameters(), noopProposer{}, terminals.Groups)
 	default:
 		panic(fmt.Errorf("unknown command: %s", c.ctx.Command()))
 	}

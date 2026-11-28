@@ -87,12 +87,11 @@ func (r *runner) Run(
 	proposer backend.Proposer,
 	fileGroups command.FileGroups,
 ) (*secrets.Instance, backend.Handle, error) {
-	files := fileGroups.Files()
 	switch name {
 	case secrets.Create:
-		return r.state.startCreateOperation(ctx, params, proposer, files)
+		return r.state.startCreateOperation(ctx, params, proposer, fileGroups)
 	default:
-		return r.state.startUpdateOperation(ctx, instanceId, name, params, proposer, files)
+		return r.state.startUpdateOperation(ctx, instanceId, name, params, proposer, fileGroups)
 	}
 }
 

@@ -15,6 +15,16 @@ type OperationRequest struct {
 	Reason string              `json:"reason"`
 }
 
+// StartOperationRequest creates an operation: POST /operations.
+// Create operations carry SecretId and no InstanceId; other operations carry
+// InstanceId (and derive their secret from it), with Name saying which.
+type StartOperationRequest struct {
+	SecretId         string                `json:"secretId,omitempty"`
+	InstanceId       string                `json:"instanceId,omitempty"`
+	Name             secrets.OperationName `json:"name"`
+	OperationRequest `json:""`
+}
+
 // AttachRequest is one attach. Fds are the descriptors that share the
 // file. Mode is what the process does with it.
 type AttachRequest struct {
@@ -40,14 +50,4 @@ func (r AttachRequest) Validate() error {
 		seen[fd] = true
 	}
 	return nil
-}
-
-// StartOperationRequest creates an operation: POST /operations.
-// Create operations carry SecretId and no InstanceId; other operations carry
-// InstanceId (and derive their secret from it), with Name saying which.
-type StartOperationRequest struct {
-	SecretId         string                `json:"secretId,omitempty"`
-	InstanceId       string                `json:"instanceId,omitempty"`
-	Name             secrets.OperationName `json:"name"`
-	OperationRequest `json:""`
 }
