@@ -1,12 +1,19 @@
 # Integration test for secret instances. Create, activate, test, deactivate,
 # destroy lifecycle and instance listing.
 # We verify:
-# - a successful operation enters the state of the same name
+# - a successful operation enters its target state
 # - revision counts status writes: create completes at 2, each later success adds 2
 # - list returns current instances, newest createdAt first
 # - createdAt <= startedAt <= completedAt, and state.enteredAt equals completedAt
 { self, pkgs, ... }:
 let
+  targetState = {
+    create = "inactive";
+    activate = "active";
+    test = "tested";
+    deactivate = "inactive";
+    destroy = "destroyed";
+  };
   expectedInstance = action: revision: {
     secret = {
       id = "db-creds";
@@ -19,7 +26,7 @@ let
     };
     revision = revision;
     state = {
-      name = action;
+      name = targetState.${action};
     };
     operation = {
       secretId = "db-creds";
@@ -72,6 +79,7 @@ pkgs.testers.runNixOSTest {
       return datetime.fromisoformat(machine.succeed("date '+%Y-%m-%dT%H:%M:%S.%6NZ'").strip())
 
     startTime = date()
+    targetState = loads('${builtins.toJSON targetState}')
 
     def testTimes(values):
       endTime = date()
@@ -83,7 +91,7 @@ pkgs.testers.runNixOSTest {
         completedAt = datetime.fromisoformat(operation.pop("completedAt"))
         enteredAt = datetime.fromisoformat(state.pop("enteredAt"))
         assert operation.pop("instanceId") == value["id"], f"operation instanceId does not match instance id: {value}"
-        assert state["name"] == operation["name"], f"state {state['name']} does not match operation {operation['name']}"
+        assert state["name"] == targetState[operation["name"]], f"state {state['name']} is not the target of operation {operation['name']}"
         assert startTime <= createdAt <= startedAt <= completedAt <= endTime, f"unexpected operation times; violated condition: {startTime} <= {createdAt} <= {startedAt} <= {completedAt} <= {endTime}"
         assert enteredAt == completedAt, f"state enteredAt {enteredAt} does not match completedAt {completedAt}"
 
