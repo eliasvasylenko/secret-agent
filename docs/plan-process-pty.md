@@ -1,36 +1,20 @@
 # The PTY next to the script
 
-> Branch `process-pty`. Last updated: 27 Nov 2026.
+> Branch `process-pty`. Last updated: 30 Nov 2026.
+>
+> Steps 1 and 2 are in the tree. The script's PTY opens at 0×0; sizes are
+> step 3 and are not on the wire yet.
 >
 > Moves the PTY relay from the CLI broker into `command.Process`, so it is
-> opened next to the script on whichever host runs it. Replaces § Target
-> design and step 4 of [plan-terminal.md](plan-terminal.md). The threat
-> model, the gate, and the prompt there still hold.
+> opened next to the script on whichever host runs it. Replaces the broker
+> design in [plan-terminal.md](plan-terminal.md). The threat model, the gate,
+> and the prompt there still hold.
 
 ---
 
-## Why move it
+## Why it moved
 
-The broker sits in front of the backend interface. The CLI swaps its
-terminals for PTY slaves and pipes, and every backend receives those. That is
-right for sqlite in the CLI. Over HTTP it is a second relay: the server's
-attach already opens a PTY for `tty`/`ctty` and a pipe for `r`/`w`, and
-copies, so it is a broker too.
-
-Two brokers in a row cost us:
-
-- Two PTYs over HTTP, and the raw rule in the HTTP client to make them
-  compose (`MakeRaw` on the slave, as opposed to `setRaw` on the operator).
-- No path for a resize. The HTTP client holds the broker's slave, which is not
-  the CLI's controlling terminal, so the CLI receives no `SIGWINCH` for it.
-- Other terminals become pipes, because a second local PTY looked like extra
-  machinery. The server already opens one for a `tty` attach.
-
-Trust does not need the client-side relay. Over HTTP the server never receives
-a descriptor for the operator's terminal, only bytes on a socket, so it
-cannot change settings, inject, or keep the device. Locally the script is a
-child, and the relay in front of it is what keeps the device away. Both cases
-are "a PTY next to the script".
+The CLI used to sit a broker in front of every backend: it swapped the operator's terminals for a PTY slave and pipes, and the server opened a second PTY for a `tty` or `ctty` attach. Two relays in a row meant two PTYs over HTTP, a raw-mode rule in the HTTP client so they would compose, no `SIGWINCH` for the operator's terminal (the client held the broker's slave, which was not the CLI's controlling terminal), and other terminals turned into pipes. The server never receives the operator's terminal device, only bytes, so the trust boundary does not need a client-side PTY. The relay now sits in `command.Process`, next to the script, on whichever host runs it.
 
 ---
 
@@ -64,9 +48,9 @@ keeps its signature.
   `< in.txt`, `/dev/null`). Anything else is copied through a PTY or pipe by
   mode. `Process` refuses an `*os.File` that is a terminal: a script never
   receives a terminal device it did not get from `Process`.
-- A terminal group carries a window: the size to open the PTY at, and a
-  channel of later sizes. `Process` sets each one on the master; the kernel
-  then signals the script's foreground group if it is the ctty.
+- A terminal group carries a window: the size to open the PTY at, and later
+  sizes for the controlling terminal only. `Process` sets each one on the
+  master with `TIOCSWINSZ`. See § Window size.
 
 ### `Process`
 
@@ -117,17 +101,45 @@ terminal stream:
   so Ctrl-C still cancels and never becomes a byte.
 - The stream reads with the polling loop, so `Close` stops it without closing
   the operator's descriptor.
-- The ctty stream watches `SIGWINCH` and `SIGTSTP`: a resize goes on the
-  group's window channel; Ctrl-Z restores, stops the CLI, and re-enters raw
-  mode on resume.
+- The ctty stream watches `SIGWINCH` and `SIGTSTP`. A resize is read from
+  the terminal and sent on the group's window; Ctrl-Z restores, stops the
+  CLI, and re-enters raw mode on resume. `SIGTSTP` is handled today.
+  `SIGWINCH` is step 3.
 - `interruptContext`'s restore closes these streams, which restores the
   terminals. Drain and hang-up are no longer the CLI's job.
 
 The prompt gate (plan-terminal step 5) wraps the ctty stream, so it holds
 and pauses the same way for either backend.
 
-A read-write non-terminal keeps an empty mode instead of failing grouping, as
-the broker does today. The HTTP client still skips it.
+A read-write non-terminal keeps an empty mode instead of failing grouping.
+The HTTP client still skips it.
+
+### Window size
+
+A window size is two integers on the terminal (`TIOCGWINSZ` / `TIOCSWINSZ`).
+`SIGWINCH` does not carry them. The kernel delivers that signal to the
+foreground process group of the session whose controlling terminal changed
+size, and the process then reads the size from the terminal.
+
+The CLI runs in the operator's session, so it receives `SIGWINCH` for the
+operator's controlling terminal only. Another terminal (`> /dev/pts/5`, a
+different pane) belongs to that pane's session. Resizing it signals that
+session, not the CLI. The CLI holds a descriptor and can read the size at
+any time, which is how every terminal gets its size when its PTY is opened.
+Nothing tells the CLI that the other terminal changed afterwards, so that
+PTY keeps its opening size.
+
+Setting the size on the script's PTY master updates what the script reads
+back. The kernel sends the script `SIGWINCH` only when that PTY is the
+script's controlling terminal. A `tty` PTY changes size without a signal
+unless the script has adopted it as its controlling terminal (bash may do
+this when no group is `ctty` and the terminal is on stdin). Copying the size
+is the whole job. Forwarding `SIGWINCH`, or signals in general, does not
+carry the numbers, and the CLI does not receive the signal for any terminal
+but its own controlling one. `SIGINT` and `SIGTSTP` stay with the CLI: Ctrl-C
+cancels, Ctrl-Z suspends.
+
+Today no size is copied. Every script PTY opens at 0×0, locally and over HTTP.
 
 ---
 
@@ -140,8 +152,8 @@ the broker does today. The HTTP client still skips it.
 | Other terminals on stdio | A PTY of their own, mode `tty`. The script sees `test -t` true. Replaces the pipe split. |
 | Which source terminals the CLI changes | Any terminal group it reads: raw with `ISIG`. Write-only terminals are untouched. |
 | Raw over HTTP | Set by the CLI on the operator's terminal, same as local. The HTTP client sets nothing. |
-| Live resize | ctty only: it is the only terminal the CLI gets `SIGWINCH` for, and the only one whose resize signals the script. Other terminals keep their initial size. |
-| Resize over HTTP | `POST /operations/{operationId}/window`, keyed by `fd`, like Docker's resize call. The attach stream stays raw bytes. |
+| Live resize | The controlling terminal only. See § Window size. Other terminals keep the size they had when the PTY was opened. |
+| Resize over HTTP | `POST /operations/{operationId}/window`, keyed by `fd`, like Docker's resize call. The attach stream stays raw bytes. Not built. |
 | A terminal `*os.File` in a group | Refused by `Process`. |
 | Pending attach dropped | Noticed at start or lease expiry. |
 
@@ -151,7 +163,7 @@ the broker does today. The HTTP client still skips it.
 
 Each step leaves the tests passing.
 
-**1. `Process` opens the relay for streams.** `FileGroup.File` becomes a
+**1. Done. `Process` opens the relay for streams.** `FileGroup.File` becomes a
 stream. `Process` passes an `*os.File` through and opens a PTY or pipe for
 anything else, with the drain and hang-up above. The server stops opening
 PTYs and pipes and hands conns to the runner. The CLI broker is unchanged, so
@@ -163,7 +175,7 @@ Tests: server claim tests check conns and modes instead of `att.process`;
 `r`, `w`, a leftover hung up at exit, and output kept at exit. The HTTP
 e2e tests pass unchanged.
 
-**2. The CLI opens streams; the broker goes.** `operate` uses `GroupFiles`
+**2. Done. The CLI opens streams; the broker goes.** `operate` uses `GroupFiles`
 and the CLI terminal streams above. `Process` refuses terminal `*os.File`s.
 Over HTTP this removes the second PTY: no double echo, Ctrl-C still
 cancels. `OpenBroker`, `pipeTerminal`, and `brokerState` are deleted. Sizes
@@ -188,9 +200,11 @@ script's `stty size` follows); `TestCLI_httpFarTerminal` from
 test; the endpoint rejects a non-terminal fd, an unattached fd, and a
 caller who is not the creator.
 
-**4. Docs.** [http-api.md](http-api.md) (attach body, window endpoint,
-`tty` is now sent by the CLI) and [plan-terminal.md](plan-terminal.md)
-(§ Target design, step 4, Decisions, and Open questions 3 point here).
+**4. Docs.** [http-api.md](http-api.md) and [plan-terminal.md](plan-terminal.md)
+describe the relay as it is, including that `tty` is sent by the CLI and that
+no window is on the wire. The attach `window` field and
+`POST /operations/{operationId}/window` are written into the API doc when
+step 3 lands.
 
 `http-client-raw` is not merged. Step 3 takes its wire field, docs, and e2e
 test; its raw-mode code is superseded by step 2.
@@ -215,12 +229,11 @@ test; its raw-mode code is superseded by step 2.
 
 ## References
 
-- `internal/command/command.go`: `Process`
-- `internal/command/broker_linux.go`: drain, hang-up, polling copy, signals
-  (moved by steps 1 and 2)
+- `internal/command/command.go`, `relay_linux.go`: `Process`, the relay
+- `internal/command/terminals_linux.go`: CLI terminal streams, `SIGTSTP`
 - `internal/command/group.go`: `FileGroup`, `GroupFiles`
-- `internal/server/controller.go`, `operation_entry.go`, `upgrade.go`:
-  attach handler, attachments, upgrade
+- `internal/server/controller.go`, `operation_entry.go`, `operations.go`,
+  `upgrade.go`: attach handler, attachments, upgrade
 - `internal/client/attach.go`, `runner.go`: attach streams
 - `internal/cli/cli.go`: `operate`, `interruptContext`
 - Branch `http-client-raw`: attach `window` field, `TestCLI_httpFarTerminal`

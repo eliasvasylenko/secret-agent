@@ -17,16 +17,28 @@ custom protocol name is not filtered.
 Every operation is created **pending** under its own global operation ID, hangs its
 attach streams, and starts as a separate call. Execute begins only at the start call,
 with the streams already connected. Only the operation's creator may attach to it.
-A file drop **before start** deletes the pending operation; **a process-writable
-file disconnecting while running** cancels it. **Input EOF while running** closes
-process input only. An attach is one open file: its JSON body's `fds` lists
-every process descriptor that refers to it, the way a local `dup` does, and
-`mode` is what the process does with it: today `r`, `w`, `tty`, or `ctty`.
-`{"fds":[1,2],"mode":"w"}` is `2>&1`. `{"fds":[0,1,2],"mode":"ctty"}` is a
-shared controlling terminal. The client chooses the mode from the file it is
-forwarding. Separate files are separate attaches. Bytes after the `101` are
-that mode's stream; a later mode may speak a file protocol on the same
-upgrade instead of raw copies.
+An attach is one open file: its JSON body's `fds` lists every process
+descriptor that refers to it, the way a local `dup` does, and `mode` is what
+the process does with it: `r`, `w`, `tty`, or `ctty`. `{"fds":[1,2],"mode":"w"}`
+is `2>&1`. `{"fds":[0,1,2],"mode":"ctty"}` is one controlling terminal. `tty`
+is a terminal that is not installed as the controlling terminal. The CLI sends
+`ctty` for the operator's controlling terminal and `tty` for any other
+terminal. A read-write non-terminal such as `/dev/null` has no mode and is not
+attached. Separate files are separate attaches.
+
+Bytes after the `101` are that file's stream. No terminal device crosses the
+connection. The host that runs the process opens a PTY for `tty` and `ctty`
+and a pipe for `r` and `w`. Nothing in the attach body carries a window size,
+so that PTY opens at 0×0. `ctty` is installed as the process's controlling
+terminal before it starts. `tty` is not. If no group is `ctty` and a `tty` is
+the process's stdin, bash may take that terminal as `/dev/tty` anyway; other
+programs do not.
+
+Nothing reads an attach before start, so a client that drops one while the
+operation is pending is seen when the copy starts or when the pending lease
+expires. While running, closing a stream ends that copy. The process is killed
+only when the operation is cancelled. EOF on an `r` stream closes the process's
+read end. EOF on a terminal does not hang the PTY up.
 
 `expiresAt` is how long the operation stays readable: 10 minutes
 (`--pending-operation-ttl`) from creation while it is pending, reset to 2 minutes
@@ -162,7 +174,8 @@ unknown `instanceId` is **404**.
 ```
 1. POST /operations                             (pending operation, get operationId)
 2. POST upgrade attach for each distinct open file
-   (body `{"fds":[0,1,2],"mode":"ctty"}` when stdio is one controlling terminal)
+   (`{"fds":[0,1,2],"mode":"ctty"}` when stdio is one controlling terminal;
+   `{"fds":[1],"mode":"tty"}` for another terminal; `r` or `w` for a pipe or file)
 3. POST /operations/{operationId}/start         (short request ctx)
 4. Read Instance from response body             (op accepted)
 5. GET /operations/{operationId}?untilDone=30s (outcome; poll again while it is still running)
