@@ -2,15 +2,12 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-	"sync"
 	"time"
 
-	"github.com/eliasvasylenko/secret-agent/internal/backend"
 	"github.com/eliasvasylenko/secret-agent/internal/command"
 	"github.com/eliasvasylenko/secret-agent/internal/executor"
 	"github.com/eliasvasylenko/secret-agent/internal/secrets"
@@ -18,90 +15,6 @@ import (
 )
 
 var errNoOperation = NewErrorResponse(http.StatusNotFound, fmt.Errorf("no such operation"))
-
-const (
-	defaultPendingOperationTTL  = 10 * time.Minute
-	defaultFinishedOperationTTL = 2 * time.Minute
-)
-
-// operationLeases is how long an operation is kept while waiting to start,
-// and how long its outcome is kept once it has finished.
-type operationLeases struct {
-	pending  time.Duration
-	finished time.Duration
-}
-
-func newOperationLeases(pending, finished time.Duration) operationLeases {
-	if pending <= 0 {
-		pending = defaultPendingOperationTTL
-	}
-	if finished <= 0 {
-		finished = defaultFinishedOperationTTL
-	}
-	return operationLeases{pending: pending, finished: finished}
-}
-
-// operationMap is the operations this process currently knows, by id.
-// It adds an entry and removes that entry when it closes.
-type operationMap struct {
-	m sync.Map
-}
-
-func (t *operationMap) add(e *operationEntry) {
-	// Findable before the lease starts, so the timer cannot fire first and
-	// then lose the delete to the add.
-	t.m.Store(e.id(), e)
-	t.lease(e, e.leases.pending)
-}
-
-func (t *operationMap) remove(e *operationEntry) { t.m.Delete(e.id()) }
-
-func (t *operationMap) get(id string) (*operationEntry, error) {
-	entry, ok := t.m.Load(id)
-	if !ok {
-		return nil, errNoOperation
-	}
-	return entry.(*operationEntry), nil
-}
-
-// lease closes e after ttl if it is still in the state it has now.
-func (t *operationMap) lease(e *operationEntry, ttl time.Duration) {
-	from, ok := e.setLease(ttl)
-	if !ok {
-		return
-	}
-	time.AfterFunc(ttl, func() {
-		if e.expire(from) {
-			t.remove(e)
-		}
-	})
-}
-
-func (t *operationMap) cancel(e *operationEntry) error {
-	err, closed := e.cancel()
-	if closed {
-		t.remove(e)
-	}
-	return err
-}
-
-// finish records the outcome and keeps the entry for the finished lease.
-func (t *operationMap) finish(e *operationEntry, instance *secrets.Instance, err error) {
-	e.finish(instance, err)
-	t.lease(e, e.leases.finished)
-}
-
-// watch waits for the run and records how it finished.
-func (t *operationMap) watch(e *operationEntry, handle backend.Handle) {
-	go func() {
-		final, err := handle.Wait(e.ctx)
-		if e.ctx.Err() != nil {
-			_ = handle.Cancel(context.Background())
-			final, err = handle.Wait(context.Background())
-		}
-		t.finish(e, final, err)
-	}()
-}
 
 type operationState string
 
@@ -119,14 +32,12 @@ const (
 // record, the attaches, and the run.
 //
 // It stays pending until start, then started until it finishes completed or
-// failed. Cancel, a failed attach upgrade, or the lease expiring closes it.
-// pending, completed, and failed expire. started does not.
+// failed. Cancel or closeIf closes it.
 //
-// Lock mu around transitions. Don't call out while holding it, except to
-// claimAttach's take.
+// It is not safe for concurrent use; its registration serializes access.
+// The identity fields, params, ctx, and done may be read without it.
 type operationEntry struct {
 	params    executor.OperationParameters
-	leases    operationLeases
 	ctx       context.Context
 	cancelRun context.CancelFunc
 	done      chan struct{}
@@ -136,22 +47,19 @@ type operationEntry struct {
 	byFd map[int]*attachment
 	ctty int
 
-	mu sync.Mutex
 	// op's identity fields are immutable; its lifecycle fields (StartedBy,
 	// StartedAt, CompletedAt, FailedAt, and InstanceId for create) advance
-	// under mu as the instance reports them.
-	op        secrets.Operation
-	state     operationState
-	expiresAt time.Time
-	instance  *secrets.Instance
+	// as the instance reports them.
+	op       secrets.Operation
+	state    operationState
+	instance *secrets.Instance
 }
 
-// newOperationEntry creates a pending operation. The map adds it.
-func newOperationEntry(creator, secretId, instanceId string, name secrets.OperationName, params executor.OperationParameters, leases operationLeases) *operationEntry {
+// newOperationEntry creates a pending operation.
+func newOperationEntry(creator, secretId, instanceId string, name secrets.OperationName, params executor.OperationParameters) *operationEntry {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &operationEntry{
 		params:    params,
-		leases:    leases,
 		ctx:       ctx,
 		cancelRun: cancel,
 		done:      make(chan struct{}),
@@ -187,28 +95,16 @@ func (e *operationEntry) fileGroups() command.FileGroups {
 	return groups
 }
 
-// setLease records the expiry and the state it applies to. A closed entry
-// is not leased.
-func (e *operationEntry) setLease(ttl time.Duration) (operationState, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.state == operationClosed {
-		return "", false
-	}
-	e.expiresAt = time.Now().Add(ttl)
-	return e.state, true
-}
-
-// closeLocked stops the run and closes attaches. Caller holds mu.
-func (e *operationEntry) closeLocked() {
+// close stops the run and closes attaches.
+func (e *operationEntry) close() {
 	e.state = operationClosed
 	e.cancelRun()
 	e.closeAttachments()
-	e.signalDoneLocked()
+	e.signalDone()
 }
 
-// signalDoneLocked wakes waiters. Caller holds mu. Safe to call twice.
-func (e *operationEntry) signalDoneLocked() {
+// signalDone wakes waiters. Safe to call twice.
+func (e *operationEntry) signalDone() {
 	select {
 	case <-e.done:
 	default:
@@ -250,39 +146,12 @@ func (e *operationEntry) conflict() error {
 	return NewErrorResponse(http.StatusConflict, fmt.Errorf("operation already %s", e.state))
 }
 
-// errAttachUpgrade means the connection was recorded and the 101 failed.
-// The caller cancels the operation.
-var errAttachUpgrade = errors.New("attach upgrade failed")
-
-// claimAttach takes a connection as the file for these descriptors, then
-// tells the client the upgrade succeeded. Each descriptor once, and only
-// one ctty. Pending only. take runs under the lock after the checks, so a
-// start that waits for the lock includes the attachment; take must not
-// block on the network. accept runs after the lock is released. Nothing
-// reads the connection before start, so bytes the client sends early
-// reach the process.
-//
-// An error before the connection is taken leaves the response writable.
-// errAttachUpgrade means it was recorded and the 101 failed; the caller
-// cancels the operation.
-func (e *operationEntry) claimAttach(principal string, fds []int, mode command.FileMode, take func() (upgrade, error)) error {
-	u, err := e.recordAttach(principal, fds, mode, take)
-	if err != nil {
-		return err
-	}
-	if err := u.accept(); err != nil {
-		return fmt.Errorf("%w: %w", errAttachUpgrade, err)
-	}
-	return nil
-}
-
-// recordAttach checks the claim and records the taken connection.
-func (e *operationEntry) recordAttach(principal string, fds []int, mode command.FileMode, take func() (upgrade, error)) (upgrade, error) {
+// attach checks the claim, then takes a connection as the file for these
+// descriptors. Each descriptor once, and only one ctty. Pending only.
+func (e *operationEntry) attach(principal string, fds []int, mode command.FileMode, take func() (upgrade, error)) (upgrade, error) {
 	if e.createdBy() != principal {
 		return upgrade{}, NewErrorResponse(http.StatusForbidden, fmt.Errorf("operation not created by this principal"))
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	switch e.state {
 	case operationClosed:
 		return upgrade{}, errNoOperation
@@ -318,8 +187,6 @@ func (e *operationEntry) recordAttach(principal string, fds []int, mode command.
 // start moves pending to started. Descriptors that were not attached stay
 // unattached. The caller runs the operation after this returns.
 func (e *operationEntry) start() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	switch e.state {
 	case operationClosed:
 		return errNoOperation
@@ -328,7 +195,6 @@ func (e *operationEntry) start() error {
 		return e.conflict()
 	}
 	e.state = operationStarted
-	e.expiresAt = time.Time{}
 	return nil
 }
 
@@ -337,8 +203,6 @@ func (e *operationEntry) started(instance *secrets.Instance) {
 	if instance == nil {
 		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.instance = instance
 	e.op.StartedBy = instance.Operation.StartedBy
 	e.op.StartedAt = instance.Operation.StartedAt
@@ -347,10 +211,12 @@ func (e *operationEntry) started(instance *secrets.Instance) {
 	}
 }
 
-// finish records completed or failed and closes the attaches.
-func (e *operationEntry) finish(instance *secrets.Instance, err error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+// finish moves started to completed or failed, closes the attaches, and
+// returns the state it moved to. Anything else is left as it is.
+func (e *operationEntry) finish(instance *secrets.Instance, err error) (operationState, bool) {
+	if e.state != operationStarted {
+		return e.state, false
+	}
 	if instance != nil {
 		e.instance = instance
 		e.op.CompletedAt = instance.Operation.CompletedAt
@@ -366,15 +232,14 @@ func (e *operationEntry) finish(instance *secrets.Instance, err error) {
 	}
 	e.cancelRun()
 	e.closeAttachments()
-	e.signalDoneLocked()
+	e.signalDone()
+	return e.state, true
 }
 
 // cancel closes a pending operation immediately. A started one is
 // cancelled and stays until watch finishes it. A finished one is left
-// to expire. closed is true when the map should drop the entry.
+// alone. closed is true when the map should drop the entry.
 func (e *operationEntry) cancel() (err error, closed bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	switch e.state {
 	case operationClosed:
 		return errNoOperation, false
@@ -382,41 +247,33 @@ func (e *operationEntry) cancel() (err error, closed bool) {
 		e.cancelRun()
 		return nil, false
 	case operationPending:
-		e.closeLocked()
+		e.close()
 		return nil, true
 	default:
 		return e.conflict(), false
 	}
 }
 
-// expire closes the entry if it is still in the state the lease was for.
-// The bool is true when the map should drop the entry.
-func (e *operationEntry) expire(from operationState) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.state != from {
+// closeIf closes the entry if it is still in state.
+func (e *operationEntry) closeIf(state operationState) bool {
+	if e.state != state {
 		return false
 	}
-	e.closeLocked()
+	e.close()
 	return true
 }
 
-func (e *operationEntry) operation() secrets.Operation {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.op
+// operationSnapshot is the entry's own state. When the map drops it is not
+// part of it.
+type operationSnapshot struct {
+	operation secrets.Operation
+	state     operationState
+	instance  *secrets.Instance
 }
 
-func (e *operationEntry) snapshot() (OperationStatusResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *operationEntry) snapshot() (operationSnapshot, error) {
 	if e.state == operationClosed {
-		return OperationStatusResponse{}, errNoOperation
+		return operationSnapshot{}, errNoOperation
 	}
-	return OperationStatusResponse{
-		Operation: e.op,
-		State:     string(e.state),
-		ExpiresAt: e.expiresAt,
-		Instance:  e.instance,
-	}, nil
+	return operationSnapshot{operation: e.op, state: e.state, instance: e.instance}, nil
 }
