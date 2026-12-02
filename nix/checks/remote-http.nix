@@ -118,7 +118,7 @@ pkgs.testers.runNixOSTest {
       created = instance_json(output)
       assert created["operation"]["startedBy"] == "john@caddy", f"startedBy: {created}"
       assert created["operation"]["name"] == "create", f"op: {created}"
-      assert created["state"]["name"] == "create", f"state: {created}"
+      assert created["state"]["name"] == "inactive", f"state: {created}"
       instance_id = created["id"]
 
     with subtest("activate over HTTPS"):
@@ -128,7 +128,7 @@ pkgs.testers.runNixOSTest {
       activated = instance_json(output)
       assert activated["operation"]["startedBy"] == "john@caddy", f"startedBy: {activated}"
       assert activated["operation"]["name"] == "activate", f"op: {activated}"
-      assert activated["state"]["name"] == "activate", f"state: {activated}"
+      assert activated["state"]["name"] == "active", f"state: {activated}"
 
     with subtest("local unix is still the socket credential"):
       output = server.succeed("secret-agent create remote </dev/null")

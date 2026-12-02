@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/eliasvasylenko/secret-agent/internal/command"
@@ -17,15 +18,17 @@ type processCommandCall struct {
 	Env    command.Environment
 }
 
-func stdinString(files command.Files) string {
-	if len(files.Fds) == 0 || files.Fds[0] == nil {
-		return ""
+func stdinString(groups command.FileGroups) string {
+	for _, group := range groups {
+		if slices.Contains(group.Fds, 0) {
+			b, err := io.ReadAll(group.File)
+			if err != nil {
+				return ""
+			}
+			return string(b)
+		}
 	}
-	b, err := io.ReadAll(files.Fds[0])
-	if err != nil {
-		return ""
-	}
-	return string(b)
+	return ""
 }
 
 func stdinFile(t *testing.T, s string) *os.File {
@@ -48,7 +51,7 @@ func TestExecute(t *testing.T) {
 	ctx := context.Background()
 	var call processCommandCall
 	saved := processCommand
-	processCommand = func(cmd *command.Command, _ context.Context, stdio command.Files, env command.Environment) error {
+	processCommand = func(cmd *command.Command, _ context.Context, stdio command.FileGroups, env command.Environment) error {
 		call = processCommandCall{Script: cmd.Script, Stdin: stdinString(stdio), Env: env}
 		return nil
 	}
@@ -58,7 +61,7 @@ func TestExecute(t *testing.T) {
 		Id:     "test-secret",
 		Create: command.New("echo -n", nil, ""),
 	}
-	stdio := command.Files{Tty: command.NoTty}
+	var stdio command.FileGroups
 	err := Execute(ctx, s, secrets.Create, stdio, OperationParameters{}, "inst-1")
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -81,7 +84,7 @@ func TestExecute_withEnv(t *testing.T) {
 	ctx := context.Background()
 	var call processCommandCall
 	saved := processCommand
-	processCommand = func(cmd *command.Command, _ context.Context, stdio command.Files, env command.Environment) error {
+	processCommand = func(cmd *command.Command, _ context.Context, stdio command.FileGroups, env command.Environment) error {
 		call = processCommandCall{Script: cmd.Script, Stdin: stdinString(stdio), Env: env}
 		return nil
 	}
@@ -95,7 +98,7 @@ func TestExecute_withEnv(t *testing.T) {
 		Reason:    "test",
 		StartedBy: "tests",
 	}
-	stdio := command.Files{Fds: []*os.File{stdinFile(t, "stdin")}, Tty: command.NoTty}
+	stdio := command.FileGroups{{Fds: []int{0}, Mode: command.Read, File: stdinFile(t, "stdin")}}
 	err := Execute(ctx, s, secrets.Create, stdio, params, "inst-1")
 	if err != nil {
 		t.Fatalf("Execute with env: %v", err)
@@ -118,14 +121,14 @@ func TestExecute_noCommandForOp(t *testing.T) {
 	ctx := context.Background()
 	var called bool
 	saved := processCommand
-	processCommand = func(*command.Command, context.Context, command.Files, command.Environment) error {
+	processCommand = func(*command.Command, context.Context, command.FileGroups, command.Environment) error {
 		called = true
 		return nil
 	}
 	defer func() { processCommand = saved }()
 
 	s := &secrets.Secret{Id: "no-cmds"}
-	stdio := command.Files{Tty: command.NoTty}
+	var stdio command.FileGroups
 	err := Execute(ctx, s, secrets.Create, stdio, OperationParameters{}, "id")
 	if err != nil {
 		t.Fatalf("Execute when no command for op should succeed (no-op): %v", err)
@@ -139,13 +142,13 @@ func TestExecute_returnsCommandError(t *testing.T) {
 	ctx := context.Background()
 	wantErr := fmt.Errorf("command failed")
 	saved := processCommand
-	processCommand = func(*command.Command, context.Context, command.Files, command.Environment) error {
+	processCommand = func(*command.Command, context.Context, command.FileGroups, command.Environment) error {
 		return wantErr
 	}
 	defer func() { processCommand = saved }()
 
 	s := &secrets.Secret{Id: "x", Create: command.New("script", nil, "")}
-	stdio := command.Files{Tty: command.NoTty}
+	var stdio command.FileGroups
 	err := Execute(ctx, s, secrets.Create, stdio, OperationParameters{}, "id")
 	if err != wantErr {
 		t.Errorf("Execute err = %v, want %v", err, wantErr)
@@ -155,7 +158,7 @@ func TestExecute_returnsCommandError(t *testing.T) {
 func TestExecute_noCommand(t *testing.T) {
 	ctx := context.Background()
 	s := &secrets.Secret{Id: "leaf"}
-	stdio := command.Files{Fds: []*os.File{stdinFile(t, "input")}, Tty: command.NoTty}
+	stdio := command.FileGroups{{Fds: []int{0}, Mode: command.Read, File: stdinFile(t, "input")}}
 	err := Execute(ctx, s, secrets.Create, stdio, OperationParameters{}, "id")
 	if err != nil {
 		t.Errorf("Execute with no command for op should succeed (no-op): %v", err)

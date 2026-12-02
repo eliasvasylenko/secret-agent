@@ -18,7 +18,6 @@ import (
 type Controller struct {
 	secretStore backend.Backend
 	operations  operationMap
-	leases      operationLeases
 	middleware  func(perms auth.Permissions, next http.HandlerFunc) http.Handler
 }
 
@@ -31,7 +30,7 @@ func NewController(secretStore backend.Backend, policy *auth.Policy, limiter *Li
 	}
 	return &Controller{
 		secretStore: secretStore,
-		leases:      newOperationLeases(pendingTTL, finishedTTL),
+		operations:  newOperationMap(pendingTTL, finishedTTL),
 		middleware:  middleware,
 	}
 }
@@ -74,6 +73,10 @@ func (c *Controller) buildHandler(registerHandler func(pattern string, handler h
 	registerHandler("POST /operations/{operationId}/attach", c.middleware(
 		auth.Permissions{auth.Instances: auth.Write},
 		c.attachOperation,
+	))
+	registerHandler("POST /operations/{operationId}/window", c.middleware(
+		auth.Permissions{auth.Instances: auth.Write},
+		c.resizeOperation,
 	))
 	registerHandler("POST /operations/{operationId}/start", c.middleware(
 		auth.Permissions{auth.Secrets: auth.Write, auth.Instances: auth.Write},
@@ -225,17 +228,17 @@ func (s *Controller) createOperation(w http.ResponseWriter, r *http.Request) {
 		Env:    request.Env,
 		Forced: request.Forced,
 		Reason: request.Reason,
-	}, s.leases)
-	s.operations.add(entry)
-	snapshot, err := entry.snapshot()
+	})
+	reg := s.operations.add(entry)
+	status, err := reg.status()
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	writeResult(w, OperationCreatedResponse{
-		OperationID: snapshot.Operation.Id,
-		State:       snapshot.State,
-		ExpiresAt:   snapshot.ExpiresAt,
+		OperationID: status.Operation.Id,
+		State:       status.State,
+		ExpiresAt:   status.ExpiresAt,
 	}, http.StatusCreated)
 }
 
@@ -249,7 +252,7 @@ func isInstanceOperation(name secrets.OperationName) bool {
 }
 
 func (s *Controller) getOperation(w http.ResponseWriter, r *http.Request) {
-	entry, ok := s.operationForCreator(w, r)
+	reg, ok := s.operationForCreator(w, r)
 	if !ok {
 		return
 	}
@@ -259,55 +262,112 @@ func (s *Controller) getOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if untilDone > 0 {
-		entry.wait(r.Context(), untilDone)
+		reg.entry.wait(r.Context(), untilDone)
 	}
-	snapshot, err := entry.snapshot()
+	status, err := reg.status()
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeResult(w, snapshot, http.StatusOK)
+	writeResult(w, status, http.StatusOK)
 }
 
-func (s *Controller) startOperation(w http.ResponseWriter, r *http.Request) {
-	entry, ok := s.operationForCreator(w, r)
+func (s *Controller) attachOperation(w http.ResponseWriter, r *http.Request) {
+	if !connectionUpgrade(r, AttachUpgradeProtocol) {
+		writeError(w, NewErrorResponse(http.StatusUpgradeRequired, fmt.Errorf("connection upgrade required")))
+		return
+	}
+
+	var request AttachRequest
+	if err := readBody(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := request.Validate(); err != nil {
+		writeError(w, NewErrorResponse(http.StatusBadRequest, err))
+		return
+	}
+
+	identity := identityFromContext(r.Context())
+	if identity == nil {
+		writeError(w, NewErrorResponse(http.StatusUnauthorized, fmt.Errorf("identity not found in context")))
+		return
+	}
+
+	reg, err := s.operations.get(r.PathValue("operationId"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	err = reg.claimAttach(identity.Principal.GetName(), request, func() (upgrade, error) {
+		return takeUpgrade(w)
+	})
+	if errors.Is(err, errAttachUpgrade) {
+		_ = s.operations.cancel(reg)
+		return
+	}
+	if err != nil {
+		writeError(w, err)
+	}
+}
+
+// resizeOperation gives a terminal attachment a new size.
+func (s *Controller) resizeOperation(w http.ResponseWriter, r *http.Request) {
+	var request WindowRequest
+	if err := readBody(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	reg, ok := s.operationForCreator(w, r)
 	if !ok {
 		return
 	}
-	if !s.mayStart(w, r, identityFromContext(r.Context()), entry.secretId()) {
+	if err := reg.resize(request.Fd, request.Size); err != nil {
+		writeError(w, err)
 		return
 	}
-	if err := entry.start(); err != nil {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Controller) startOperation(w http.ResponseWriter, r *http.Request) {
+	reg, ok := s.operationForCreator(w, r)
+	if !ok {
+		return
+	}
+	if !s.mayStart(w, r, identityFromContext(r.Context()), reg.entry.secretId()) {
+		return
+	}
+	op, groups, err := reg.start()
+	if err != nil {
 		writeError(w, err)
 		return
 	}
 
-	op := entry.operation()
-	params := entry.params
+	params := reg.entry.params
 	params.CreatedBy = op.CreatedBy
 	params.CreatedAt = op.CreatedAt
 	params.StartedBy = op.CreatedBy
 	// r.Context() is the accept ctx for Run (persist only); execute uses Handle.
 	instance, handle, err := s.secretStore.Runner(op.SecretId).Run(
-		r.Context(), op.Name, op.InstanceId, params, noopProposer{}, entry.fileGroups(),
+		r.Context(), op.Name, op.InstanceId, params, noopProposer{}, groups,
 	)
 	if err != nil {
 		// Rejected at accept: the operation has failed, and stays readable as such.
-		s.operations.finish(entry, nil, err)
+		s.operations.finish(reg, nil, err)
 		writeError(w, err)
 		return
 	}
-	entry.started(instance)
-	s.operations.watch(entry, handle)
+	reg.started(instance)
+	s.operations.watch(reg, handle)
 	writeResult(w, instance, http.StatusOK)
 }
 
 func (s *Controller) deleteOperation(w http.ResponseWriter, r *http.Request) {
-	entry, ok := s.operationForCreator(w, r)
+	reg, ok := s.operationForCreator(w, r)
 	if !ok {
 		return
 	}
-	if err := s.operations.cancel(entry); err != nil {
+	if err := s.operations.cancel(reg); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -315,22 +375,22 @@ func (s *Controller) deleteOperation(w http.ResponseWriter, r *http.Request) {
 }
 
 // operationForCreator loads the operation named in the URL and checks the caller created it.
-func (s *Controller) operationForCreator(w http.ResponseWriter, r *http.Request) (*operationEntry, bool) {
+func (s *Controller) operationForCreator(w http.ResponseWriter, r *http.Request) (*registration, bool) {
 	identity := identityFromContext(r.Context())
 	if identity == nil {
 		writeError(w, NewErrorResponse(http.StatusUnauthorized, fmt.Errorf("identity not found in context")))
 		return nil, false
 	}
-	entry, err := s.operations.get(r.PathValue("operationId"))
+	reg, err := s.operations.get(r.PathValue("operationId"))
 	if err != nil {
 		writeError(w, err)
 		return nil, false
 	}
-	if entry.createdBy() != identity.Principal.GetName() {
+	if reg.entry.createdBy() != identity.Principal.GetName() {
 		writeError(w, NewErrorResponse(http.StatusForbidden, fmt.Errorf("operation not created by this principal")))
 		return nil, false
 	}
-	return entry, true
+	return reg, true
 }
 
 // mayStart is the permission gate at start: whoever starts must hold the grant,

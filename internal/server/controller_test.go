@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -187,40 +188,78 @@ func expectCatalog(mockBackend *mocks.MockBackend, mockCatalog *mocks.MockCatalo
 	})
 }
 
-func newPendingOp(c *Controller, principal string) *operationEntry {
-	entry := newOperationEntry(principal, "sid", "", secrets.Create, executor.OperationParameters{}, c.leases)
-	c.operations.add(entry)
-	return entry
+func newPendingOp(c *Controller, principal string) *registration {
+	entry := newOperationEntry(principal, "sid", "", secrets.Create, executor.OperationParameters{})
+	return c.operations.add(entry)
 }
 
-func readyOp(c *Controller, principal string) *operationEntry {
-	entry := newPendingOp(c, principal)
-	attachAllClaims(c, entry.id(), principal)
-	return entry
+func readyOp(c *Controller, principal string) *registration {
+	reg := newPendingOp(c, principal)
+	attachAllClaims(c, reg.entry.id(), principal)
+	return reg
 }
 
-func attachAllClaims(c *Controller, operationId, principal string) {
-	entry, err := c.operations.get(operationId)
+// attachAllClaims attaches fds 0, 1 and 2 and returns the client end of
+// each connection.
+func attachAllClaims(c *Controller, operationId, principal string) map[int]net.Conn {
+	reg, err := c.operations.get(operationId)
 	if err != nil {
 		panic(err)
 	}
+	peers := map[int]net.Conn{}
 	for fd := 0; fd <= 2; fd++ {
 		mode := command.Write
 		if fd == 0 {
 			mode = command.Read
 		}
-		if _, err := entry.claimAttach(principal, []int{fd}, mode); err != nil {
-			panic(err)
-		}
+		_, peers[fd] = attachPipe(reg, principal, []int{fd}, mode)
 	}
+	return peers
 }
 
-func beginOp(t *testing.T, c *Controller, entry *operationEntry, handle backend.Handle) {
+// attachPipe attaches one end of a pipe to fds. It returns the attached
+// connection and the other end.
+func attachPipe(reg *registration, principal string, fds []int, mode command.FileMode) (conn, peer net.Conn) {
+	conn, peer, err := claimPipe(reg, principal, fds, mode)
+	if err != nil {
+		panic(err)
+	}
+	return conn, peer
+}
+
+func claimPipe(reg *registration, principal string, fds []int, mode command.FileMode) (conn, peer net.Conn, err error) {
+	err = reg.claimAttach(principal, AttachRequest{Fds: fds, Mode: mode}, func() (upgrade, error) {
+		conn, peer = net.Pipe()
+		return upgrade{Conn: conn, accept: func() error { return nil }}, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, peer, nil
+}
+
+// groupFile is the file the runner was given for fd.
+func groupFile(groups command.FileGroups, fd int) io.ReadWriter {
+	for _, group := range groups {
+		if slices.Contains(group.Fds, fd) {
+			return group.File
+		}
+	}
+	return nil
+}
+
+func beginOp(t *testing.T, c *Controller, reg *registration, handle backend.Handle) {
 	t.Helper()
-	if err := entry.start(); err != nil {
+	if _, _, err := reg.start(); err != nil {
 		t.Fatal(err)
 	}
-	c.operations.watch(entry, handle)
+	c.operations.watch(reg, handle)
+}
+
+// unregistered reports whether the controller no longer finds reg.
+func unregistered(c *Controller, reg *registration) bool {
+	_, err := c.operations.get(reg.entry.id())
+	return err != nil
 }
 
 // eventually polls until check passes or the deadline is hit.
@@ -855,7 +894,7 @@ func TestController_startOperation_passesAttachedFiles(t *testing.T) {
 		fileGroups command.FileGroups,
 	) (*secrets.Instance, backend.Handle, error) {
 		go func() {
-			capturedStdin, _ = io.ReadAll(fileGroups.Files().Fds[0])
+			capturedStdin, _ = io.ReadAll(groupFile(fileGroups, 0))
 			close(stdinRead)
 			handle.complete()
 		}()
@@ -863,14 +902,14 @@ func TestController_startOperation_passesAttachedFiles(t *testing.T) {
 	})
 
 	c, mux, principal := newTestController(t, mockBackend)
-	entry := readyOp(c, principal)
+	entry := newPendingOp(c, principal)
+	peers := attachAllClaims(c, entry.entry.id(), principal)
 	go func() {
-		peer := entry.byFd[0].peer
-		_, _ = peer.Write([]byte("payload"))
-		_ = peer.Close()
+		_, _ = peers[0].Write([]byte("payload"))
+		_ = peers[0].Close()
 	}()
 
-	rec := postStart(t, mux, entry.id())
+	rec := postStart(t, mux, entry.entry.id())
 	if rec.Code != http.StatusOK {
 		t.Fatalf("start status = %d, want 200\nbody: %s", rec.Code, rec.Body.Bytes())
 	}
@@ -1055,13 +1094,11 @@ func TestController_finishedOperationExpires(t *testing.T) {
 
 	getStatus := func() int {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://test/operations/"+entry.id(), nil))
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://test/operations/"+entry.entry.id(), nil))
 		return rec.Code
 	}
 	eventually(t, time.Second, func() bool { return getStatus() == http.StatusNotFound })
-	if _, err := c.operations.get(entry.id()); err == nil {
-		t.Fatal("expired entry still registered")
-	}
+	eventually(t, time.Second, func() bool { return unregistered(c, entry) })
 }
 
 func TestController_pendingOperationExpires(t *testing.T) {
@@ -1069,11 +1106,8 @@ func TestController_pendingOperationExpires(t *testing.T) {
 	c := NewController(&mocks.MockBackend{}, policy, NewLimiter(0, 0), 5*time.Millisecond, time.Hour)
 
 	entry := newPendingOp(c, principal)
-	eventually(t, time.Second, func() bool {
-		_, err := c.operations.get(entry.id())
-		return err != nil
-	})
-	if err := entry.start(); err == nil {
+	eventually(t, time.Second, func() bool { return unregistered(c, entry) })
+	if _, _, err := entry.start(); err == nil {
 		t.Fatal("expired entry could be started")
 	}
 }
@@ -1086,7 +1120,7 @@ func TestController_startedOperationDoesNotExpire(t *testing.T) {
 	handle := &trackingHandle{inst: &secrets.Instance{Id: "i1"}, done: make(chan struct{})}
 	beginOp(t, c, entry, handle)
 	time.Sleep(20 * time.Millisecond)
-	if _, err := c.operations.get(entry.id()); err != nil {
+	if unregistered(c, entry) {
 		t.Fatal("started entry expired")
 	}
 	handle.complete()
@@ -1106,7 +1140,7 @@ func TestController_attachOperation_rejectsMissingContentType(t *testing.T) {
 	c, mux, principal := newTestController(t, &mocks.MockBackend{})
 	entry := newPendingOp(c, principal)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "http://test/operations/"+entry.id()+"/attach", strings.NewReader(`{"fds":[0],"mode":"r"}`))
+	req := httptest.NewRequest(http.MethodPost, "http://test/operations/"+entry.entry.id()+"/attach", strings.NewReader(`{"fds":[0],"mode":"r"}`))
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", AttachUpgradeProtocol)
 	mux.ServeHTTP(rec, req)
@@ -1120,7 +1154,7 @@ func TestController_getOperation_rejectsBadUntilDone(t *testing.T) {
 	entry := newPendingOp(c, principal)
 	for _, query := range []string{"untilDone=yes", "untilDone=-1s"} {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://test/operations/"+entry.id()+"?"+query, nil))
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://test/operations/"+entry.entry.id()+"?"+query, nil))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s status = %d, want 400\nbody: %s", query, rec.Code, rec.Body.Bytes())
 		}
@@ -1133,16 +1167,16 @@ func TestController_startOperation_afterDeleteNotFound(t *testing.T) {
 	if err := c.operations.cancel(entry); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.operations.get(entry.id()); err == nil {
+	if !unregistered(c, entry) {
 		t.Fatal("cancelled entry still registered")
 	}
 
-	rec := postStart(t, mux, entry.id())
+	rec := postStart(t, mux, entry.entry.id())
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404\nbody: %s", rec.Code, rec.Body.Bytes())
 	}
 	// A stale pointer cannot transition the closed entry either.
-	if err := entry.start(); err == nil {
+	if _, _, err := entry.start(); err == nil {
 		t.Fatal("closed entry could be started")
 	}
 }
@@ -1174,11 +1208,9 @@ func TestController_getActive(t *testing.T) {
 
 func TestController_startOperation_allowsPartialAttach(t *testing.T) {
 	c, _, principal := newTestController(t, &mocks.MockBackend{})
-	entry := newPendingOp(c, principal)
-	if _, err := entry.claimAttach(principal, []int{0}, command.Read); err != nil {
-		t.Fatal(err)
-	}
-	if err := entry.start(); err != nil {
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{0}, command.Read)
+	if _, _, err := reg.start(); err != nil {
 		t.Fatalf("start with only fd 0 attached: %v", err)
 	}
 }
@@ -1199,40 +1231,11 @@ func TestController_createOperation_rejectsCreateWithInstance(t *testing.T) {
 	}
 }
 
-func TestPendingOperation_stdinEOFDoesNotCancel(t *testing.T) {
-	c, _, principal := newTestController(t, &mocks.MockBackend{})
-	op := readyOp(c, principal)
-	handle := &trackingHandle{inst: &secrets.Instance{Id: "i1"}, done: make(chan struct{})}
-	beginOp(t, c, op, handle)
-
-	c.operations.attachEnded(op, op.byFd[0])
-	if _, err := c.operations.get(op.id()); err != nil {
-		t.Fatal("stdin EOF closed a started op")
-	}
-	if handle.wasCanceled() {
-		t.Fatal("stdin EOF canceled the op")
-	}
-	handle.complete()
-}
-
-func TestPendingOperation_stdoutDisconnectCancels(t *testing.T) {
-	c, _, principal := newTestController(t, &mocks.MockBackend{})
-	op := readyOp(c, principal)
-	handle := &trackingHandle{inst: &secrets.Instance{Id: "i1"}, done: make(chan struct{})}
-	beginOp(t, c, op, handle)
-
-	c.operations.attachEnded(op, op.byFd[1])
-	<-handle.done
-	if !handle.wasCanceled() {
-		t.Fatal("stdout disconnect did not cancel the op")
-	}
-}
-
 func TestPendingOperation_twoPendingCoexist(t *testing.T) {
 	c, _, principal := newTestController(t, &mocks.MockBackend{})
 	first := readyOp(c, principal)
 	second := readyOp(c, principal)
-	if first == second || first.id() == second.id() {
+	if first == second || first.entry.id() == second.entry.id() {
 		t.Fatal("pending operations are not distinct")
 	}
 }
@@ -1257,7 +1260,7 @@ func TestController_attachThenStart_stdinReachesRun(t *testing.T) {
 		fileGroups command.FileGroups,
 	) (*secrets.Instance, backend.Handle, error) {
 		go func() {
-			capturedStdin, _ = io.ReadAll(fileGroups.Files().Fds[0])
+			capturedStdin, _ = io.ReadAll(groupFile(fileGroups, 0))
 			close(stdinRead)
 			handle.complete()
 		}()
@@ -1351,106 +1354,188 @@ func upgradeAttach(t *testing.T, serverURL, operationId string, fd int) net.Conn
 	return conn
 }
 
-func TestClaimAttach_sharedOutputIsOneFile(t *testing.T) {
+func TestAttach_sharedOutputIsOneFile(t *testing.T) {
 	c, _, principal := newTestController(t, &mocks.MockBackend{})
-	entry := newPendingOp(c, principal)
-	if _, err := entry.claimAttach(principal, []int{1, 2}, command.Write); err != nil {
-		t.Fatal(err)
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{1, 2}, command.Write)
+	attachPipe(reg, principal, []int{0}, command.Read)
+	entry := reg.entry
+	if entry.byFd[1] != entry.byFd[2] {
+		t.Fatal("stdout and stderr are not one attachment")
 	}
-	if _, err := entry.claimAttach(principal, []int{0}, command.Read); err != nil {
-		t.Fatal(err)
+	if entry.byFd[0] == entry.byFd[1] {
+		t.Fatal("stdin was joined onto the output attachment")
 	}
-	in := entry.byFd[0]
-	out := entry.byFd[1]
-	errOut := entry.byFd[2]
-	if out.process != errOut.process {
-		t.Fatal("stdout and stderr do not share a file")
+	groups := entry.fileGroups()
+	if len(groups) != 2 {
+		t.Fatalf("groups = %+v, want stdin and one output", groups)
 	}
-	if in.process == out.process {
-		t.Fatal("stdin was joined onto the output file")
-	}
-
-	if _, err := out.process.Write([]byte("both")); err != nil {
-		t.Fatal(err)
-	}
-	_ = out.process.Close()
-	got, err := io.ReadAll(out.peer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "both" {
-		t.Fatalf("output = %q", got)
+	if groupFile(groups, 1) != groupFile(groups, 2) || groupFile(groups, 1) != entry.byFd[1].conn {
+		t.Fatal("stdout and stderr do not share the connection")
 	}
 }
 
-func TestClaimAttach_extraDescriptorKeepsItsNumber(t *testing.T) {
+func TestAttach_extraDescriptorKeepsItsNumber(t *testing.T) {
 	c, _, principal := newTestController(t, &mocks.MockBackend{})
-	entry := newPendingOp(c, principal)
-	attachAllClaims(c, entry.id(), principal)
-	att, err := entry.claimAttach(principal, []int{5}, command.Read)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := entry.claimAttach(principal, []int{5}, command.Read); err == nil {
-		t.Fatal("fd 5 claimed twice")
+	reg := newPendingOp(c, principal)
+	attachAllClaims(c, reg.entry.id(), principal)
+	conn, _ := attachPipe(reg, principal, []int{5}, command.Read)
+	if _, _, err := claimPipe(reg, principal, []int{5}, command.Read); err == nil {
+		t.Fatal("fd 5 attached twice")
 	}
 
-	files := entry.fileGroups().Files()
-	if len(files.Fds) != 6 {
-		t.Fatalf("files.Fds = %d entries, want 6", len(files.Fds))
-	}
-	if files.Fds[5] != att.process {
+	groups := reg.entry.fileGroups()
+	if groupFile(groups, 5) != conn {
 		t.Fatal("fd 5 does not carry the extra attachment")
 	}
-	if files.Fds[3] != nil || files.Fds[4] != nil {
+	if groupFile(groups, 3) != nil || groupFile(groups, 4) != nil {
 		t.Fatal("descriptor gap was not left empty")
 	}
-	if files.Tty != command.NoTty {
-		t.Fatalf("files.Tty = %d, want NoTty", files.Tty)
+}
+
+func TestAttach_cttyOnExtraDescriptor(t *testing.T) {
+	c, _, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	attachAllClaims(c, reg.entry.id(), principal)
+	conn, _ := attachPipe(reg, principal, []int{5}, command.Ctty)
+	if _, _, err := claimPipe(reg, principal, []int{6}, command.Ctty); err == nil {
+		t.Fatal("controlling terminal attached twice")
+	}
+	for _, group := range reg.entry.fileGroups() {
+		if group.File == conn && group.Mode != command.Ctty {
+			t.Fatalf("fd 5 mode = %s, want ctty", group.Mode)
+		}
 	}
 }
 
-func TestClaimAttach_cttyOnExtraDescriptor(t *testing.T) {
+func TestAttach_terminalIsOneFile(t *testing.T) {
 	c, _, principal := newTestController(t, &mocks.MockBackend{})
-	entry := newPendingOp(c, principal)
-	attachAllClaims(c, entry.id(), principal)
-	att, err := entry.claimAttach(principal, []int{5}, command.Ctty)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(att.close)
-	if _, err := entry.claimAttach(principal, []int{6}, command.Ctty); err == nil {
-		t.Fatal("controlling terminal claimed twice")
-	}
-
-	files := entry.fileGroups().Files()
-	if files.Tty != 5 {
-		t.Fatalf("files.Tty = %d, want 5", files.Tty)
-	}
-	if files.Fds[5] != att.process {
-		t.Fatal("fd 5 does not carry the controlling terminal")
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{0, 1, 2}, command.Ctty)
+	groups := reg.entry.fileGroups()
+	if len(groups) != 1 || groups[0].Mode != command.Ctty || len(groups[0].Fds) != 3 {
+		t.Fatalf("groups = %+v, want one ctty group for 0, 1 and 2", groups)
 	}
 }
 
-func TestClaimAttach_terminalIsOneFile(t *testing.T) {
+func postWindow(t *testing.T, mux http.Handler, operationId, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://test/operations/"+operationId+"/window", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAttach_terminalOpensAtItsWindow(t *testing.T) {
 	c, _, principal := newTestController(t, &mocks.MockBackend{})
-	entry := newPendingOp(c, principal)
-	att, err := entry.claimAttach(principal, []int{0, 1, 2}, command.Ctty)
+	reg := newPendingOp(c, principal)
+	window := command.Size{Rows: 24, Cols: 80}
+	err := reg.claimAttach(principal, AttachRequest{Fds: []int{0, 1, 2}, Mode: command.Ctty, Window: window}, func() (upgrade, error) {
+		conn, _ := net.Pipe()
+		return upgrade{Conn: conn, accept: func() error { return nil }}, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(att.close)
-	in := entry.byFd[0]
-	out := entry.byFd[1]
-	errOut := entry.byFd[2]
-	if in.process != out.process || out.process != errOut.process {
-		t.Fatal("terminal descriptors do not share a file")
+	if size, _ := reg.entry.fileGroups()[0].Window.Get(); size != window {
+		t.Fatalf("size = %+v, want 24x80", size)
 	}
-	if !command.Terminal(in.process) {
-		t.Fatal("process file is not a terminal")
+}
+
+func TestAttachRequest_windowRequiresATerminal(t *testing.T) {
+	request := AttachRequest{Fds: []int{1}, Mode: command.Write, Window: command.Size{Rows: 24, Cols: 80}}
+	if request.Validate() == nil {
+		t.Fatal("a pipe attach took a window")
 	}
-	if files := entry.fileGroups().Files(); files.Tty != 0 {
-		t.Fatalf("files.Tty = %d, want 0", files.Tty)
+}
+
+func TestController_resizeOperation_pendingChangesTheOpeningSize(t *testing.T) {
+	c, mux, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{0, 1, 2}, command.Ctty)
+	if rec := postWindow(t, mux, reg.entry.id(), `{"fd":1,"rows":30,"cols":100}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204\nbody: %s", rec.Code, rec.Body.Bytes())
+	}
+	_, groups, err := reg.start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size, _ := groups[0].Window.Get(); size != (command.Size{Rows: 30, Cols: 100}) {
+		t.Fatalf("size = %+v, want 30x100", size)
+	}
+}
+
+func TestController_resizeOperation_startedReachesTheRun(t *testing.T) {
+	c, mux, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{0, 1, 2}, command.Ctty)
+	_, groups, err := reg.start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, changed := groups[0].Window.Get()
+	if rec := postWindow(t, mux, reg.entry.id(), `{"fd":0,"rows":30,"cols":100}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204\nbody: %s", rec.Code, rec.Body.Bytes())
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("the run was not woken")
+	}
+	if size, _ := groups[0].Window.Get(); size != (command.Size{Rows: 30, Cols: 100}) {
+		t.Fatalf("size = %+v, want 30x100", size)
+	}
+}
+
+func TestController_resizeOperation_rejects(t *testing.T) {
+	c, mux, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{1}, command.Write)
+	other := c.operations.add(newOperationEntry("someone-else", "sid", "", secrets.Create, executor.OperationParameters{}))
+	for _, tc := range []struct {
+		name, operationId, body string
+		want                    int
+	}{
+		{"a pipe", reg.entry.id(), `{"fd":1,"rows":30,"cols":100}`, http.StatusConflict},
+		{"an unattached fd", reg.entry.id(), `{"fd":0,"rows":30,"cols":100}`, http.StatusConflict},
+		{"another creator's operation", other.entry.id(), `{"fd":0,"rows":30,"cols":100}`, http.StatusForbidden},
+		{"an unknown operation", "missing", `{"fd":0,"rows":30,"cols":100}`, http.StatusNotFound},
+	} {
+		if rec := postWindow(t, mux, tc.operationId, tc.body); rec.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d\nbody: %s", tc.name, rec.Code, tc.want, rec.Body.Bytes())
+		}
+	}
+}
+
+func TestAttach_closedOperationIsRefused(t *testing.T) {
+	c, _, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	if err := c.operations.cancel(reg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := claimPipe(reg, principal, []int{0}, command.Read); err == nil {
+		t.Fatal("a closed operation took a connection")
+	}
+}
+
+// A client may start as soon as it sees the 101, so the attachment must
+// already be recorded by then.
+func TestController_attachOperation_attachedBeforeSwitching(t *testing.T) {
+	c, mux, principal := newTestController(t, &mocks.MockBackend{})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	for range 20 {
+		reg := newPendingOp(c, principal)
+		conn := upgradeAttach(t, server.URL, reg.entry.id(), 0)
+		_, groups, err := reg.start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if groupFile(groups, 0) == nil {
+			t.Fatal("start right after the 101 did not include the attachment")
+		}
+		_ = conn.Close()
 	}
 }
 
@@ -1461,7 +1546,7 @@ func TestController_deleteOperation_cancelsStarted(t *testing.T) {
 	beginOp(t, c, op, handle)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodDelete, "http://test/operations/"+op.id(), nil)
+	req := httptest.NewRequest(http.MethodDelete, "http://test/operations/"+op.entry.id(), nil)
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204\nbody: %s", rec.Code, rec.Body.Bytes())
@@ -1481,7 +1566,7 @@ func TestController_getOperation_wait(t *testing.T) {
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "http://test/operations/"+op.id()+"?untilDone=1s", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://test/operations/"+op.entry.id()+"?untilDone=1s", nil)
 		mux.ServeHTTP(rec, req)
 		done <- rec
 	}()
@@ -1497,6 +1582,13 @@ func TestController_getOperation_wait(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200\nbody: %s", rec.Code, rec.Body.Bytes())
 	}
+	var status OperationStatusResponse
+	if err := json.NewDecoder(rec.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status.State != string(operationCompleted) || status.ExpiresAt.IsZero() {
+		t.Fatalf("state = %s, expiresAt = %v, want completed with the finished lease", status.State, status.ExpiresAt)
+	}
 }
 
 func TestController_getOperation_untilDoneExpires(t *testing.T) {
@@ -1507,7 +1599,7 @@ func TestController_getOperation_untilDoneExpires(t *testing.T) {
 	defer handle.complete()
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "http://test/operations/"+op.id()+"?untilDone=20ms", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://test/operations/"+op.entry.id()+"?untilDone=20ms", nil)
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200\nbody: %s", rec.Code, rec.Body.Bytes())

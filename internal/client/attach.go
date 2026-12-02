@@ -24,10 +24,12 @@ func isClosedPipe(err error) bool {
 	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EPIPE)
 }
 
-// attached is one FileGroup plus the connection for it.
+// attached is one FileGroup plus the connection for it. windowChanged is
+// closed when the terminal's size changes from the one it attached with.
 type attached struct {
 	command.FileGroup
-	conn io.ReadWriteCloser
+	conn          io.ReadWriteCloser
+	windowChanged <-chan struct{}
 }
 
 func (a attached) close() {
@@ -36,11 +38,8 @@ func (a attached) close() {
 	}
 }
 
-func attachRequest(group command.FileGroup) server.AttachRequest {
-	return server.AttachRequest{Fds: group.Fds, Mode: group.Mode}
-}
-
-// openAttach dials one attach. Tests replace it.
-var openAttach = func(c *SecretClient, ctx context.Context, operationId string, group command.FileGroup) (io.ReadWriteCloser, error) {
-	return c.upgrade(ctx, "/operations/"+operationId+"/attach", attachRequest(group))
+// openAttach dials one attach. A terminal opens at size. Tests replace it.
+var openAttach = func(c *SecretClient, ctx context.Context, operationId string, group command.FileGroup, size command.Size) (io.ReadWriteCloser, error) {
+	request := server.AttachRequest{Fds: group.Fds, Mode: group.Mode, Window: size}
+	return c.upgrade(ctx, "/operations/"+operationId+"/attach", request)
 }

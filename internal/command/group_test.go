@@ -3,10 +3,33 @@ package command
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 )
+
+func TestWindow_setWakesEveryReaderWithTheNewestSize(t *testing.T) {
+	w := NewWindow(Size{Rows: 1, Cols: 1})
+	_, first := w.Get()
+	_, second := w.Get()
+	w.Set(Size{Rows: 2, Cols: 2})
+	w.Set(Size{Rows: 3, Cols: 3})
+	for _, changed := range []<-chan struct{}{first, second} {
+		select {
+		case <-changed:
+		default:
+			t.Fatal("a reader was not woken")
+		}
+	}
+	size, changed := w.Get()
+	if size != (Size{Rows: 3, Cols: 3}) {
+		t.Fatalf("size = %+v, want the newest", size)
+	}
+	select {
+	case <-changed:
+		t.Fatal("the newest size reads as changed")
+	default:
+	}
+}
 
 func TestGroupFiles_sameFileSharesAttach(t *testing.T) {
 	read, out, err := os.Pipe()
@@ -123,15 +146,18 @@ func TestGroupFiles_twoOpensAreSeparate(t *testing.T) {
 	}
 }
 
-func TestGroupFiles_readWriteFileIsNotAStream(t *testing.T) {
+func TestGroupFiles_readWriteFileHasNoMode(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "rw")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
-	_, err = GroupFiles(Files{Fds: []*os.File{f}, Tty: NoTty})
-	if err == nil || !strings.Contains(err.Error(), "read-write file cannot be attached") {
-		t.Fatalf("GroupFiles error = %v", err)
+	groups, err := GroupFiles(Files{Fds: []*os.File{f}, Tty: NoTty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].Mode != "" || groups[0].File != f {
+		t.Fatalf("groups = %+v, want the file with no mode", groups)
 	}
 }
 
@@ -171,27 +197,6 @@ func TestGroupFiles_ttyIndexPromotesGroup(t *testing.T) {
 	}
 	if group.Mode != Ctty {
 		t.Fatalf("mode = %s, want ctty", group.Mode)
-	}
-}
-
-func TestFileGroups_Files(t *testing.T) {
-	term := testPtySlave(t)
-	read, out, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = read.Close() })
-	t.Cleanup(func() { _ = out.Close() })
-
-	files := FileGroups{
-		{Fds: []int{0}, Mode: Read, File: read},
-		{Fds: []int{1, 2}, Mode: Ctty, File: term},
-	}.Files()
-	if files.Tty != 1 {
-		t.Fatalf("Tty = %d, want 1", files.Tty)
-	}
-	if files.Fds[0] != read || files.Fds[1] != term || files.Fds[2] != term {
-		t.Fatalf("Fds = %v", files.Fds)
 	}
 }
 

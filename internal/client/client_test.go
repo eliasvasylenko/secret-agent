@@ -348,7 +348,7 @@ func TestCatalog_InstancesList_unfiltered(t *testing.T) {
 func stubAttach(t *testing.T, fn func(context.Context, string, command.FileGroup) (io.ReadWriteCloser, error)) {
 	t.Helper()
 	saved := openAttach
-	openAttach = func(_ *SecretClient, ctx context.Context, operationId string, group command.FileGroup) (io.ReadWriteCloser, error) {
+	openAttach = func(_ *SecretClient, ctx context.Context, operationId string, group command.FileGroup, _ command.Size) (io.ReadWriteCloser, error) {
 		return fn(ctx, operationId, group)
 	}
 	t.Cleanup(func() { openAttach = saved })

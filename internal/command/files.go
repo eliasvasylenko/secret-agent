@@ -8,7 +8,7 @@ import (
 )
 
 // errReadWriteFile is a duplex non-terminal. It is not an attachable mode
-// and not an I/O failure, so the broker can leave the file unchanged.
+// and not an I/O failure, so grouping can leave the file unchanged.
 var errReadWriteFile = errors.New("read-write file cannot be attached")
 
 // NoTty means no controlling terminal.
@@ -27,6 +27,14 @@ func (f Files) file(fd int) *os.File {
 		return nil
 	}
 	return f.Fds[fd]
+}
+
+// place stores file at descriptor fd. Gaps stay nil.
+func (f *Files) place(fd int, file *os.File) {
+	if fd >= len(f.Fds) {
+		f.Fds = append(f.Fds, make([]*os.File, fd+1-len(f.Fds))...)
+	}
+	f.Fds[fd] = file
 }
 
 // FileMode is r, w, tty, or ctty. tty is a terminal. ctty is the

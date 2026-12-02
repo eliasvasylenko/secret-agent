@@ -83,13 +83,24 @@ func (c *Command) MarshalJSON() ([]byte, error) {
 	return marshal.JSON(command(*c))
 }
 
-func (c *Command) Process(ctx context.Context, files Files, environment Environment) error {
+// Process runs the script with these groups and returns when it exits.
+// Each stream gets a PTY or pipe of its own, closed after the script and
+// its leftovers are done with it. Cancelling ctx kills the script's
+// process group.
+func (c *Command) Process(ctx context.Context, groups FileGroups, environment Environment) error {
 	env := c.Environment.ExpandAndMergeWith(environment)
 
 	shell, args, err := BuildShellExec(c.Script, c.Shell)
 	if err != nil {
 		return err
 	}
+
+	relay, err := openRelay(groups)
+	if err != nil {
+		return err
+	}
+	defer relay.close()
+	files := relay.files
 
 	subProcess := execCommand(ctx, shell, args...)
 	subProcess.Env = append(subProcess.Env, env.Render()...)
@@ -121,7 +132,6 @@ func (c *Command) Process(ctx context.Context, files Files, environment Environm
 	if err := subProcess.Start(); err != nil {
 		return fmt.Errorf("process failed '%v' - %s", c, err.Error())
 	}
-
 	if err := subProcess.Wait(); err != nil {
 		return fmt.Errorf("process failed '%v' - %s", c, err)
 	}

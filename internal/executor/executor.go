@@ -33,7 +33,7 @@ func (p OperationParameters) Validate(maxReasonLength int) error {
 }
 
 // Execute runs the command for the given operation on the secret.
-func Execute(ctx context.Context, secret *secrets.Secret, operation secrets.OperationName, files command.Files, parameters OperationParameters, instanceId string) error {
+func Execute(ctx context.Context, secret *secrets.Secret, operation secrets.OperationName, fileGroups command.FileGroups, parameters OperationParameters, instanceId string) error {
 	parameters.Env = secret.Environment.ExpandAndMergeWith(command.Environment{
 		"INSTANCE":   instanceId,
 		"SECRET":     secret.Id,
@@ -44,7 +44,7 @@ func Execute(ctx context.Context, secret *secrets.Secret, operation secrets.Oper
 
 	cmd := secret.Command(operation)
 	if cmd != nil {
-		return processCommand(cmd, ctx, files, parameters.Env)
+		return processCommand(cmd, ctx, fileGroups, parameters.Env)
 	}
 	return nil
 }

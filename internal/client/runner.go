@@ -57,6 +57,7 @@ func (r *httpRunner) Run(
 	handle.operationId = operationId
 	handle.startPumps()
 	handle.startJoin()
+	handle.followWindows()
 	armed = false
 	return instance, handle, nil
 }
@@ -91,14 +92,20 @@ func (r *httpRunner) attachAll(ctx context.Context, operationId string, fileGrou
 		if !group.Mode.Valid() {
 			continue
 		}
-		conn, err := openAttach(r.client, ctx, operationId, group)
+		att := attached{FileGroup: group}
+		var size command.Size
+		if group.Window != nil {
+			size, att.windowChanged = group.Window.Get()
+		}
+		conn, err := openAttach(r.client, ctx, operationId, group, size)
 		if err != nil {
 			for _, att := range opened {
 				att.close()
 			}
 			return nil, err
 		}
-		opened = append(opened, attached{FileGroup: group, conn: conn})
+		att.conn = conn
+		opened = append(opened, att)
 	}
 	return opened, nil
 }
@@ -116,6 +123,12 @@ func (r *httpRunner) getOperation(ctx context.Context, operationId string, until
 		req.URL.RawQuery = query.Encode()
 	}
 	return Do[*server.OperationStatusResponse](r.client.client, req, err)
+}
+
+func (r *httpRunner) postWindow(ctx context.Context, operationId string, fd int, size command.Size) error {
+	req, err := r.client.buildRequest(ctx, http.MethodPost, "/operations/"+operationId+"/window", server.WindowRequest{Fd: fd, Size: size})
+	_, err = Do[struct{}](r.client.client, req, err)
+	return err
 }
 
 func (r *httpRunner) deleteOperation(ctx context.Context, operationId string) error {
@@ -167,6 +180,31 @@ func (h *runHandle) startPumps() {
 			conn, in := group.conn, group.File
 			go func() { _ = copyAttach(conn, in, conn) }()
 		}
+	}
+}
+
+// followWindows posts each terminal's later sizes until the operation ends
+// or is cancelled. A size that fails to post is dropped.
+func (h *runHandle) followWindows() {
+	for _, group := range h.groups {
+		if group.Window == nil {
+			continue
+		}
+		fd, window, windowChanged := group.Fds[0], group.Window, group.windowChanged
+		go func() {
+			for {
+				select {
+				case <-windowChanged:
+				case <-h.done:
+					return
+				case <-h.joinCtx.Done():
+					return
+				}
+				var size command.Size
+				size, windowChanged = window.Get()
+				_ = h.runner.postWindow(h.joinCtx, h.operationId, fd, size)
+			}
+		}()
 	}
 }
 

@@ -208,7 +208,7 @@ func TestProcess(t *testing.T) {
 			}()
 
 			files := Files{Fds: []*os.File{stdinR, stdoutW, devNull(t)}, Tty: NoTty}
-			err = command.Process(context.Background(), files, Environment{})
+			err = command.Process(context.Background(), fileGroups(t, files), Environment{})
 			if err != nil {
 				t.Errorf("unexpected error '%v'", err)
 			}
@@ -289,7 +289,7 @@ func TestProcess_sessionAndCredential(t *testing.T) {
 	}
 
 	t.Run("own session", func(t *testing.T) {
-		if err := New("true", nil, "").Process(context.Background(), Files{Tty: NoTty}, nil); err != nil {
+		if err := New("true", nil, "").Process(context.Background(), nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got.SysProcAttr == nil || !got.SysProcAttr.Setsid {
@@ -304,7 +304,7 @@ func TestProcess_sessionAndCredential(t *testing.T) {
 		cred := &syscall.Credential{Uid: 1000, Gid: 1000, Groups: []uint32{1001}}
 		cmd := New("true", nil, "")
 		cmd.Credential = cred
-		if err := cmd.Process(context.Background(), Files{Tty: NoTty}, nil); err == nil {
+		if err := cmd.Process(context.Background(), nil, nil); err == nil {
 			t.Fatal("starting as another user should be refused")
 		}
 		if !cmp.Equal(got.SysProcAttr.Credential, cred) {

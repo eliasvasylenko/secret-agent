@@ -72,7 +72,7 @@ func TestUpgradeAttach_ok(t *testing.T) {
 		}
 	}()
 
-	conn, err := openAttach(mustUnixClient(t, socket), ctx, "op1", command.FileGroup{Fds: []int{0}, Mode: command.Read})
+	conn, err := openAttach(mustUnixClient(t, socket), ctx, "op1", command.FileGroup{Fds: []int{0}, Mode: command.Read}, command.Size{})
 	if err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}

@@ -17,16 +17,31 @@ custom protocol name is not filtered.
 Every operation is created **pending** under its own global operation ID, hangs its
 attach streams, and starts as a separate call. Execute begins only at the start call,
 with the streams already connected. Only the operation's creator may attach to it.
-A file drop **before start** deletes the pending operation; **a process-writable
-file disconnecting while running** cancels it. **Input EOF while running** closes
-process input only. An attach is one open file: its JSON body's `fds` lists
-every process descriptor that refers to it, the way a local `dup` does, and
-`mode` is what the process does with it: today `r`, `w`, `tty`, or `ctty`.
-`{"fds":[1,2],"mode":"w"}` is `2>&1`. `{"fds":[0,1,2],"mode":"ctty"}` is a
-shared controlling terminal. The client chooses the mode from the file it is
-forwarding. Separate files are separate attaches. Bytes after the `101` are
-that mode's stream; a later mode may speak a file protocol on the same
-upgrade instead of raw copies.
+An attach is one open file: its JSON body's `fds` lists every process
+descriptor that refers to it, the way a local `dup` does, and `mode` is what
+the process does with it: `r`, `w`, `tty`, or `ctty`. `{"fds":[1,2],"mode":"w"}`
+is `2>&1`. `{"fds":[0,1,2],"mode":"ctty"}` is one controlling terminal. `tty`
+is a terminal that is not installed as the controlling terminal. The CLI sends
+`ctty` for the operator's controlling terminal and `tty` for any other
+terminal. A read-write non-terminal such as `/dev/null` has no mode and is not
+attached. Separate files are separate attaches.
+
+Bytes after the `101` are that file's stream. No terminal device crosses the
+connection. The host that runs the process opens a PTY for `tty` and `ctty`
+and a pipe for `r` and `w`. A terminal attach may carry
+`"window":{"rows":24,"cols":80}`, the size its PTY opens at; without one it
+opens at 0×0. `POST /operations/{operationId}/window` changes the size later,
+and the process gets `SIGWINCH` from the kernel if the terminal is its
+controlling terminal. `ctty` is installed as the process's controlling
+terminal before it starts. `tty` is not. If no group is `ctty` and a `tty` is
+the process's stdin, bash may take that terminal as `/dev/tty` anyway; other
+programs do not.
+
+Nothing reads an attach before start, so a client that drops one while the
+operation is pending is seen when the copy starts or when the pending lease
+expires. While running, closing a stream ends that copy. The process is killed
+only when the operation is cancelled. EOF on an `r` stream closes the process's
+read end. EOF on a terminal does not hang the PTY up.
 
 `expiresAt` is how long the operation stays readable: 10 minutes
 (`--pending-operation-ttl`) from creation while it is pending, reset to 2 minutes
@@ -57,7 +72,8 @@ travels in the body.
 | Method | Path | Notes |
 |--------|------|-------|
 | POST | `/operations` | Create a **pending** operation. `201 {operationId, state, expiresAt}`. Never runs anything. |
-| POST + Upgrade | `/operations/{operationId}/attach` | Protocol `secret-agent-process/1`. JSON body `{"fds":[0,1,2],"mode":"ctty"}` claims one file. `mode` is required (`r`/`w`/`tty`/`ctty`). `Content-Type` must be `application/json`. The body is read before the upgrade; bytes after the `101` are the file's stream. Creator only. |
+| POST + Upgrade | `/operations/{operationId}/attach` | Protocol `secret-agent-process/1`. JSON body `{"fds":[0,1,2],"mode":"ctty","window":{"rows":24,"cols":80}}` claims one file. `mode` is required (`r`/`w`/`tty`/`ctty`). `window` is optional and only for `tty`/`ctty`. `Content-Type` must be `application/json`. The body is read before the upgrade; bytes after the `101` are the file's stream. Creator only. |
+| POST | `/operations/{operationId}/window` | `{"fd":0,"rows":30,"cols":100}`. `fd` is any descriptor of a `tty`/`ctty` attach. While pending, the PTY opens at this size; once started, it is resized. `204`. A finished operation is `409`, as is an fd that is not attached or not a terminal. Creator only. |
 | GET | `/operations/{operationId}` | `{operation, state, expiresAt, instance?}`. `?untilDone=30s` holds until the operation is `completed` or `failed`, or for that long, then returns the snapshot. Omitting it returns the snapshot immediately. Creator only. |
 | POST | `/operations/{operationId}/start` | Starts; the starter must hold permission. Returns the `Instance`. Second start is `409`. |
 | DELETE | `/operations/{operationId}` | Cancels a pending or started operation. A finished one is `409`. |
@@ -97,11 +113,11 @@ snapshot, using an execute context independent of the request context.
 |------|------|
 | 101 | Attach upgrade OK |
 | 201 | Pending operation created |
-| 204 | Pending operation deleted |
+| 204 | Pending operation deleted; window size set |
 | 426 | Attach without Upgrade header |
 | 404 | Unknown operation, secret or instance |
 | 400 | Missing `secretId` on create, `instanceId` on a create, missing `instanceId` on other operations, mismatched `secretId`; invalid operation parameters |
-| 409 | Stream already claimed; operation already started or already finished; refused state transition |
+| 409 | Stream already claimed; operation already started or already finished; refused state transition; window for an fd that is not an attached terminal |
 | 415 | Attach or create without `Content-Type: application/json` |
 | 403 | Attach/start/GET principal ≠ operation creator; starter lacks permission |
 
@@ -162,9 +178,11 @@ unknown `instanceId` is **404**.
 ```
 1. POST /operations                             (pending operation, get operationId)
 2. POST upgrade attach for each distinct open file
-   (body `{"fds":[0,1,2],"mode":"ctty"}` when stdio is one controlling terminal)
+   (`{"fds":[0,1,2],"mode":"ctty","window":{…}}` when stdio is one controlling terminal;
+   `{"fds":[1],"mode":"tty","window":{…}}` for another terminal; `r` or `w` for a pipe or file)
 3. POST /operations/{operationId}/start         (short request ctx)
 4. Read Instance from response body             (op accepted)
+   POST /operations/{operationId}/window        (each time the controlling terminal is resized)
 5. GET /operations/{operationId}?untilDone=30s (outcome; poll again while it is still running)
 6. Server closes the attaches when the process exits; drain output before Wait returns
 ```

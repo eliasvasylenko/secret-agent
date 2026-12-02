@@ -29,3 +29,30 @@ func setRaw(f *os.File) (func(), error) {
 	}
 	return func() { _ = term.Restore(fd, state) }, nil
 }
+
+// window reads f's size.
+func window(f *os.File) (Size, error) {
+	ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
+	if err != nil {
+		return Size{}, err
+	}
+	return Size{Rows: ws.Row, Cols: ws.Col}, nil
+}
+
+// setWindow sets the size of the terminal f is a PTY master for. The
+// kernel signals SIGWINCH to the terminal's foreground group if the size
+// changed. It goes through SyscallConn, since Fd would make f blocking.
+func setWindow(f *os.File, s Size) error {
+	conn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	err = conn.Control(func(fd uintptr) {
+		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &unix.Winsize{Row: s.Rows, Col: s.Cols})
+	})
+	if err != nil {
+		return err
+	}
+	return ioctlErr
+}

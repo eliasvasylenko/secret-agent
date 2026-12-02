@@ -438,8 +438,7 @@ Phase 5 (pipe) ──→ Phase 6 (Nix) ──→ Phase 7 (cross-host)
 ```
 
 Phases 0.5–2 are implementable now on the local agent. Phase 2's prompt can land with a
-plain line prompt and move onto the plan-terminal gate once the CLI broker exists
-(plan-terminal steps 3 and 5). Approving from another terminal is possible on the wire
+plain line prompt and move onto the plan-terminal gate (plan-terminal step 5). Approving from another terminal is possible on the wire
 but needs a command that does not exist yet.
 
 ---
