@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -14,10 +15,50 @@ import (
 // File is the caller's end: a non-terminal *os.File the process is given
 // as it is, or a stream Process copies through a pipe or terminal of its
 // own.
+//
+// A terminal stream's PTY takes its size from Window, and follows it as it
+// changes. Window is nil for a stream that is not a terminal.
 type FileGroup struct {
-	Fds  []int
-	Mode FileMode
-	File io.ReadWriter
+	Fds    []int
+	Mode   FileMode
+	File   io.ReadWriter
+	Window *Window
+}
+
+// Size is a terminal's size in character cells.
+type Size struct {
+	Rows uint16 `json:"rows"`
+	Cols uint16 `json:"cols"`
+}
+
+// Window is a terminal's size as it changes. It is safe for concurrent use.
+type Window struct {
+	current atomic.Pointer[windowSize]
+}
+
+// windowSize is one size of a Window. changed is closed when the next one
+// replaces it.
+type windowSize struct {
+	size    Size
+	changed chan struct{}
+}
+
+func NewWindow(s Size) *Window {
+	w := &Window{}
+	w.current.Store(&windowSize{size: s, changed: make(chan struct{})})
+	return w
+}
+
+// Get returns the size, and a channel that is closed when it changes.
+func (w *Window) Get() (Size, <-chan struct{}) {
+	c := w.current.Load()
+	return c.size, c.changed
+}
+
+// Set changes the size, which wakes everyone waiting on the last one.
+func (w *Window) Set(s Size) {
+	old := w.current.Swap(&windowSize{size: s, changed: make(chan struct{})})
+	close(old.changed)
 }
 
 // FileGroups is the attach list: one FileGroup per open file.

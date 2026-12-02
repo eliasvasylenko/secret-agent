@@ -82,6 +82,21 @@ func TestOpenTerminals_passesNonTerminalsThrough(t *testing.T) {
 	}
 }
 
+func TestOpenTerminals_terminalCarriesItsSize(t *testing.T) {
+	slave, master := testPty(t)
+	if err := setWindow(master, Size{Rows: 24, Cols: 80}); err != nil {
+		t.Fatal(err)
+	}
+	terminals, err := OpenTerminals([]*os.File{slave})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer terminals.Close()
+	if size, _ := terminals.Groups[0].Window.Get(); size != (Size{Rows: 24, Cols: 80}) {
+		t.Fatalf("size = %+v, want 24x80", size)
+	}
+}
+
 func TestOpenTerminals_readTerminalIsRawUntilClose(t *testing.T) {
 	slave, _ := testPty(t)
 	before := lflag(t, slave)

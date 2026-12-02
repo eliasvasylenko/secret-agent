@@ -228,7 +228,7 @@ func attachPipe(reg *registration, principal string, fds []int, mode command.Fil
 }
 
 func claimPipe(reg *registration, principal string, fds []int, mode command.FileMode) (conn, peer net.Conn, err error) {
-	err = reg.claimAttach(principal, fds, mode, func() (upgrade, error) {
+	err = reg.claimAttach(principal, AttachRequest{Fds: fds, Mode: mode}, func() (upgrade, error) {
 		conn, peer = net.Pipe()
 		return upgrade{Conn: conn, accept: func() error { return nil }}, nil
 	})
@@ -1415,6 +1415,96 @@ func TestAttach_terminalIsOneFile(t *testing.T) {
 	groups := reg.entry.fileGroups()
 	if len(groups) != 1 || groups[0].Mode != command.Ctty || len(groups[0].Fds) != 3 {
 		t.Fatalf("groups = %+v, want one ctty group for 0, 1 and 2", groups)
+	}
+}
+
+func postWindow(t *testing.T, mux http.Handler, operationId, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://test/operations/"+operationId+"/window", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAttach_terminalOpensAtItsWindow(t *testing.T) {
+	c, _, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	window := command.Size{Rows: 24, Cols: 80}
+	err := reg.claimAttach(principal, AttachRequest{Fds: []int{0, 1, 2}, Mode: command.Ctty, Window: window}, func() (upgrade, error) {
+		conn, _ := net.Pipe()
+		return upgrade{Conn: conn, accept: func() error { return nil }}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size, _ := reg.entry.fileGroups()[0].Window.Get(); size != window {
+		t.Fatalf("size = %+v, want 24x80", size)
+	}
+}
+
+func TestAttachRequest_windowRequiresATerminal(t *testing.T) {
+	request := AttachRequest{Fds: []int{1}, Mode: command.Write, Window: command.Size{Rows: 24, Cols: 80}}
+	if request.Validate() == nil {
+		t.Fatal("a pipe attach took a window")
+	}
+}
+
+func TestController_resizeOperation_pendingChangesTheOpeningSize(t *testing.T) {
+	c, mux, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{0, 1, 2}, command.Ctty)
+	if rec := postWindow(t, mux, reg.entry.id(), `{"fd":1,"rows":30,"cols":100}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204\nbody: %s", rec.Code, rec.Body.Bytes())
+	}
+	_, groups, err := reg.start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size, _ := groups[0].Window.Get(); size != (command.Size{Rows: 30, Cols: 100}) {
+		t.Fatalf("size = %+v, want 30x100", size)
+	}
+}
+
+func TestController_resizeOperation_startedReachesTheRun(t *testing.T) {
+	c, mux, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{0, 1, 2}, command.Ctty)
+	_, groups, err := reg.start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, changed := groups[0].Window.Get()
+	if rec := postWindow(t, mux, reg.entry.id(), `{"fd":0,"rows":30,"cols":100}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204\nbody: %s", rec.Code, rec.Body.Bytes())
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("the run was not woken")
+	}
+	if size, _ := groups[0].Window.Get(); size != (command.Size{Rows: 30, Cols: 100}) {
+		t.Fatalf("size = %+v, want 30x100", size)
+	}
+}
+
+func TestController_resizeOperation_rejects(t *testing.T) {
+	c, mux, principal := newTestController(t, &mocks.MockBackend{})
+	reg := newPendingOp(c, principal)
+	attachPipe(reg, principal, []int{1}, command.Write)
+	other := c.operations.add(newOperationEntry("someone-else", "sid", "", secrets.Create, executor.OperationParameters{}))
+	for _, tc := range []struct {
+		name, operationId, body string
+		want                    int
+	}{
+		{"a pipe", reg.entry.id(), `{"fd":1,"rows":30,"cols":100}`, http.StatusConflict},
+		{"an unattached fd", reg.entry.id(), `{"fd":0,"rows":30,"cols":100}`, http.StatusConflict},
+		{"another creator's operation", other.entry.id(), `{"fd":0,"rows":30,"cols":100}`, http.StatusForbidden},
+		{"an unknown operation", "missing", `{"fd":0,"rows":30,"cols":100}`, http.StatusNotFound},
+	} {
+		if rec := postWindow(t, mux, tc.operationId, tc.body); rec.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d\nbody: %s", tc.name, rec.Code, tc.want, rec.Body.Bytes())
+		}
 	}
 }
 

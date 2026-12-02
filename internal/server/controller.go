@@ -74,6 +74,10 @@ func (c *Controller) buildHandler(registerHandler func(pattern string, handler h
 		auth.Permissions{auth.Instances: auth.Write},
 		c.attachOperation,
 	))
+	registerHandler("POST /operations/{operationId}/window", c.middleware(
+		auth.Permissions{auth.Instances: auth.Write},
+		c.resizeOperation,
+	))
 	registerHandler("POST /operations/{operationId}/start", c.middleware(
 		auth.Permissions{auth.Secrets: auth.Write, auth.Instances: auth.Write},
 		c.startOperation,
@@ -295,7 +299,7 @@ func (s *Controller) attachOperation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	err = reg.claimAttach(identity.Principal.GetName(), request.Fds, request.Mode, func() (upgrade, error) {
+	err = reg.claimAttach(identity.Principal.GetName(), request, func() (upgrade, error) {
 		return takeUpgrade(w)
 	})
 	if errors.Is(err, errAttachUpgrade) {
@@ -305,6 +309,24 @@ func (s *Controller) attachOperation(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, err)
 	}
+}
+
+// resizeOperation gives a terminal attachment a new size.
+func (s *Controller) resizeOperation(w http.ResponseWriter, r *http.Request) {
+	var request WindowRequest
+	if err := readBody(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	reg, ok := s.operationForCreator(w, r)
+	if !ok {
+		return
+	}
+	if err := reg.resize(request.Fd, request.Size); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Controller) startOperation(w http.ResponseWriter, r *http.Request) {

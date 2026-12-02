@@ -20,11 +20,17 @@ import (
 // open: the far PTY does echo and line editing, and Ctrl-C still signals
 // this process. Other terminals and their settings are left alone.
 // Close restores them.
+//
+// Each terminal group's Window is the terminal's size. Only the controlling
+// terminal's Window changes after that: this process gets SIGWINCH for
+// that terminal only.
 type Terminals struct {
 	Groups FileGroups
 
 	raw     []*terminal
-	wake    int // write end of a pipe; closing it ends every blocked Read
+	ctty    *os.File // the controlling terminal, if a group holds it
+	window  *Window  // the controlling terminal's size
+	wake    int      // write end of a pipe; closing it ends every blocked Read
 	signals chan os.Signal
 	done    chan struct{}
 	once    sync.Once
@@ -54,6 +60,16 @@ func OpenTerminals(fds []*os.File) (*Terminals, error) {
 			continue
 		}
 		f := group.File.(*os.File)
+		size, err := window(f)
+		if err != nil {
+			t.Close()
+			return nil, err
+		}
+		t.Groups[i].Window = NewWindow(size)
+		if group.Mode == Ctty {
+			t.ctty = f
+			t.window = t.Groups[i].Window
+		}
 		term := &terminal{file: f, wake: wake[0]}
 		if (group.Mode == Ctty || slices.Contains(group.Fds, 0)) && readable(f) {
 			if err := term.makeRaw(); err != nil {
@@ -65,9 +81,7 @@ func OpenTerminals(fds []*os.File) (*Terminals, error) {
 		}
 		t.Groups[i].File = term
 	}
-	if len(t.raw) > 0 {
-		t.watchStop()
-	}
+	t.watchSignals()
 	return t, nil
 }
 
@@ -90,24 +104,53 @@ func (t *Terminals) Close() {
 	})
 }
 
-// watchStop handles Ctrl-Z: restore the terminals, stop this process, and
-// make them raw again on resume.
-func (t *Terminals) watchStop() {
+// watchSignals handles Ctrl-Z while a terminal is raw, and SIGWINCH while
+// a group holds the controlling terminal. After either, the controlling
+// terminal's size is read again, since it may have changed while stopped.
+func (t *Terminals) watchSignals() {
+	var watched []os.Signal
+	if len(t.raw) > 0 {
+		watched = append(watched, syscall.SIGTSTP)
+	}
+	if t.ctty != nil {
+		watched = append(watched, syscall.SIGWINCH)
+	}
+	if len(watched) == 0 {
+		return
+	}
 	t.signals = make(chan os.Signal, 1)
 	t.done = make(chan struct{})
-	signal.Notify(t.signals, syscall.SIGTSTP)
+	signal.Notify(t.signals, watched...)
 	go func() {
 		defer close(t.done)
-		for range t.signals {
-			for _, term := range t.raw {
-				term.restore()
+		for sig := range t.signals {
+			if sig == syscall.SIGTSTP {
+				t.suspend()
 			}
-			_ = unix.Kill(unix.Getpid(), unix.SIGSTOP)
-			for _, term := range t.raw {
-				_ = term.makeRaw()
-			}
+			t.readWindow()
 		}
 	}()
+}
+
+// suspend restores the raw terminals, stops this process, and makes them
+// raw again on resume.
+func (t *Terminals) suspend() {
+	for _, term := range t.raw {
+		term.restore()
+	}
+	_ = unix.Kill(unix.Getpid(), unix.SIGSTOP)
+	for _, term := range t.raw {
+		_ = term.makeRaw()
+	}
+}
+
+func (t *Terminals) readWindow() {
+	if t.ctty == nil {
+		return
+	}
+	if size, err := window(t.ctty); err == nil {
+		t.window.Set(size)
+	}
 }
 
 func readable(f *os.File) bool {

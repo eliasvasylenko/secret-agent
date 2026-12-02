@@ -142,9 +142,9 @@ var errAttachUpgrade = errors.New("attach upgrade failed")
 // An error before the connection is taken leaves the response writable.
 // errAttachUpgrade means it was recorded and the 101 failed; the caller
 // cancels the operation.
-func (reg *registration) claimAttach(principal string, fds []int, mode command.FileMode, take func() (upgrade, error)) error {
+func (reg *registration) claimAttach(principal string, request AttachRequest, take func() (upgrade, error)) error {
 	reg.mu.Lock()
-	u, err := reg.entry.attach(principal, fds, mode, take)
+	u, err := reg.entry.attach(principal, request, take)
 	reg.mu.Unlock()
 	if err != nil {
 		return err
@@ -172,6 +172,13 @@ func (reg *registration) started(instance *secrets.Instance) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	reg.entry.started(instance)
+}
+
+// resize gives the terminal attached at fd a new size.
+func (reg *registration) resize(fd int, size command.Size) error {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.entry.resize(fd, size)
 }
 
 // status reports the entry and when the map will remove it.

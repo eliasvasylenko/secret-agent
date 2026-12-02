@@ -54,7 +54,7 @@ These get confused, and the design depends on keeping them apart.
 | `bash` started as a session leader with an **unowned** terminal on stdin makes it its ctty at startup (`cat` does not). | `tty` on stdin is not a promise that `/dev/tty` stays closed. Accepted and written in [http-api.md](http-api.md). It cannot happen to the operator's terminal, which another session already owns. It can happen to a PTY the process host created, and only when no group is `ctty`. |
 | HTTP attach sends bytes, never descriptors. `command.Process` opens the PTY for `tty`/`ctty` on the host that runs the script. | Neither a remote server nor the script ever holds the operator's terminal device. |
 | The CLI puts a terminal the script reads into raw mode with `ISIG` on, and the script's PTY does echo and line editing. | One PTY, locally and over HTTP. The HTTP client sets no terminal mode of its own. |
-| No window size is sent. The script's PTY opens at 0×0. | Full-screen tools misbehave until [plan-process-pty.md](plan-process-pty.md) step 3. |
+| A size is two integers on the terminal. `SIGWINCH` reaches only the foreground group of the session whose controlling terminal changed size. | The script's PTY opens at its terminal's size and follows the operator's controlling terminal. Setting the size on the master is what signals the script. See [plan-process-pty.md](plan-process-pty.md) § Window size. |
 
 ---
 
@@ -127,7 +127,6 @@ CLI.
 
 Still open after the relay moved:
 
-- The script's PTY is 0×0. Sizes are [plan-process-pty.md](plan-process-pty.md) step 3.
 - Nothing calls `Propose`, so there is no gate hold or prompt yet (step 5).
 - `tty` on stdin may become `/dev/tty` for bash when no group is `ctty`. Accepted (§ Open questions 1).
 
@@ -244,7 +243,7 @@ Each is its own change, in this order. Steps 1–3 are above.
 
 **4. Superseded.** Raw mode is set by the CLI on the operator's terminal, in
 [plan-process-pty.md](plan-process-pty.md) step 2. Window size is that plan's
-step 3.
+step 3, also done.
 
 **5. Prompt.** Replace `noopProposer` with the gate + prompt above once
 federation has a caller. Tests inject the terminal opener so they never block
@@ -278,7 +277,8 @@ redirected stdout, no `/dev/tty` under `systemd-run`.
   CLI. The operator chose to give that terminal.
 - **Another terminal given as output** (`> /dev/pts/5`) is left as it is.
   The script sees a terminal (`test -t` is true) on a PTY of its own, opened
-  at 0×0 until sizes exist.
+  at that terminal's size. It keeps that size: no `SIGWINCH` reaches the CLI
+  for another session's terminal.
 - **A CLI killed with SIGKILL** leaves every terminal it put in raw mode raw.
   `reset` fixes each.
 - **An existing `gpg-agent`** shows pinentry on whatever terminal it was
@@ -310,7 +310,7 @@ redirected stdout, no `/dev/tty` under `systemd-run`.
 | Answers from stdin | Never. `yes \| secret-agent create` cannot approve. |
 | When to prompt | Only if the CLI has a **controlling** terminal (`/dev/tty` opens). Any other tty fd is not enough. Otherwise auto-no (decline), do not hang. |
 | Extra fds (ctty not on 0/1/2, or other fds) | Pinned. See § Open questions. Do not inherit all fds. |
-| Window size | Not sent. The script's PTY opens at 0×0. [plan-process-pty.md](plan-process-pty.md) § Window size. |
+| Window size | Each terminal's PTY opens at its size; the controlling terminal's follows `SIGWINCH`. Over HTTP: `window` on the attach, then `POST /operations/{operationId}/window`. [plan-process-pty.md](plan-process-pty.md) § Window size. |
 
 ---
 
@@ -352,7 +352,7 @@ has no `/dev/tty` even if the operator has a keyboard.
 **3. Window resize. Decided in [plan-process-pty.md](plan-process-pty.md) § Window size.**
 
 The size is an ioctl, not a signal payload, and it is not in-band on the
-attach. Not built: every script PTY opens at 0×0.
+attach. Over HTTP it is the attach's `window` and the window endpoint.
 
 **4. When to prompt — decided.**
 

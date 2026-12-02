@@ -2,8 +2,7 @@
 
 > Branch `process-pty`. Last updated: 30 Nov 2026.
 >
-> Steps 1 and 2 are in the tree. The script's PTY opens at 0×0; sizes are
-> step 3 and are not on the wire yet.
+> Steps 1 to 4 are in the tree.
 >
 > Moves the PTY relay from the CLI broker into `command.Process`, so it is
 > opened next to the script on whichever host runs it. Replaces the broker
@@ -48,9 +47,12 @@ keeps its signature.
   `< in.txt`, `/dev/null`). Anything else is copied through a PTY or pipe by
   mode. `Process` refuses an `*os.File` that is a terminal: a script never
   receives a terminal device it did not get from `Process`.
-- A terminal group carries a window: the size to open the PTY at, and later
-  sizes for the controlling terminal only. `Process` sets each one on the
-  master with `TIOCSWINSZ`. See § Window size.
+- A terminal group carries `Window`, the terminal's size as it changes.
+  `Get` returns the size and a channel that is closed when it changes;
+  `Set` replaces both. `Process` opens the PTY at the size it gets, then
+  sets each later one on the master with `TIOCSWINSZ` until the relay
+  closes. A reader that wakes after several changes gets only the newest,
+  and `Set` never blocks. See § Window size.
 
 ### `Process`
 
@@ -71,7 +73,9 @@ broker's `shutdown`, moved.
 
 ### Server
 
-An attachment is `{fds, mode, conn}` (and a window, step 3). Claim no
+An attachment is `{fds, mode, conn, window}`; `window` is nil for a pipe.
+A posted window sets it, before or after start: `Process` opens the PTY
+at whatever size it holds then. Claim no
 longer opens a PTY or pipe. The attach handler stores the hijacked conn on
 the entry before it sends the 101, so a start the client sends after the
 101 includes it, and returns. Start passes the conns to the runner as group streams. `finish` and
@@ -83,10 +87,13 @@ pending is noticed at start or when the pending lease expires, not at once.
 ### HTTP client
 
 Forwards each group's stream over its attach, as it does now, with no raw
-mode of its own. Sends the group's initial size in the attach body. Posts
-later sizes to `POST /operations/{operationId}/window` with
-`{"fd":…,"rows":…,"cols":…}`. The `fd` names the attachment, since each
-terminal has its own size.
+mode of its own. Sends the size from the group's `Window` in the attach
+body, and keeps the channel it came with, so a change made before start
+is posted rather than lost. Posts later sizes to
+`POST /operations/{operationId}/window` with `{"fd":…,"rows":…,"cols":…}`
+from start until the operation ends. The `fd` names the attachment, since
+each terminal has its own size. A size that fails to post is dropped; the
+next resize sends the current one.
 
 ### CLI
 
@@ -101,10 +108,11 @@ terminal stream:
   so Ctrl-C still cancels and never becomes a byte.
 - The stream reads with the polling loop, so `Close` stops it without closing
   the operator's descriptor.
-- The ctty stream watches `SIGWINCH` and `SIGTSTP`. A resize is read from
-  the terminal and sent on the group's window; Ctrl-Z restores, stops the
-  CLI, and re-enters raw mode on resume. `SIGTSTP` is handled today.
-  `SIGWINCH` is step 3.
+- Every terminal group carries the size read from its terminal. The CLI
+  watches `SIGWINCH` while a group holds its controlling terminal, and
+  `SIGTSTP` while a terminal is raw. Ctrl-Z restores, stops the CLI, and
+  re-enters raw mode on resume. After either signal the controlling
+  terminal's size is read again and set on its group's `Window`.
 - `interruptContext`'s restore closes these streams, which restores the
   terminals. Drain and hang-up are no longer the CLI's job.
 
@@ -139,7 +147,9 @@ carry the numbers, and the CLI does not receive the signal for any terminal
 but its own controlling one. `SIGINT` and `SIGTSTP` stay with the CLI: Ctrl-C
 cancels, Ctrl-Z suspends.
 
-Today no size is copied. Every script PTY opens at 0×0, locally and over HTTP.
+So nothing forwards a signal. Every terminal PTY opens at its terminal's
+size, and the controlling terminal's PTY follows each `SIGWINCH` the CLI
+receives, locally and over HTTP.
 
 ---
 
@@ -153,7 +163,8 @@ Today no size is copied. Every script PTY opens at 0×0, locally and over HTTP.
 | Which source terminals the CLI changes | Any terminal group it reads: raw with `ISIG`. Write-only terminals are untouched. |
 | Raw over HTTP | Set by the CLI on the operator's terminal, same as local. The HTTP client sets nothing. |
 | Live resize | The controlling terminal only. See § Window size. Other terminals keep the size they had when the PTY was opened. |
-| Resize over HTTP | `POST /operations/{operationId}/window`, keyed by `fd`, like Docker's resize call. The attach stream stays raw bytes. Not built. |
+| Resize over HTTP | `POST /operations/{operationId}/window`, keyed by `fd`, like Docker's resize call. The attach stream stays raw bytes. |
+| How a size crosses the backend boundary | Fields on `FileGroup`, so `Process` reads it the same way from the CLI and from an attachment. |
 | A terminal `*os.File` in a group | Refused by `Process`. |
 | Pending attach dropped | Noticed at start or lease expiry. |
 
@@ -179,35 +190,33 @@ e2e tests pass unchanged.
 and the CLI terminal streams above. `Process` refuses terminal `*os.File`s.
 Over HTTP this removes the second PTY: no double echo, Ctrl-C still
 cancels. `OpenBroker`, `pipeTerminal`, and `brokerState` are deleted. Sizes
-wait for step 3: until then the script's PTY opens at 0x0, locally as over
-HTTP.
+waited for step 3.
 
 Tests: move `broker_linux_test.go` cases to the CLI stream and `Process`
 (raw with `ISIG`, restore, write-only untouched, read-write passes through).
 `TestCLI_otherTtySettingsUnchanged` now expects `stdout-tty` and unchanged
 settings.
 
-**3. Sizes.** First decide how a size crosses the backend boundary: a
-field on `FileGroup`, or a property of the stream. Then initial size and
-`SIGWINCH` locally; over HTTP, the attach body's `window` (from
-`http-client-raw`, without its client raw mode) and
-`POST /operations/{operationId}/window`. The HTTP client posts on the ctty
-stream's resizes.
+**3. Done. Sizes.** `FileGroup` carries a terminal's `Window`. The CLI
+reads each terminal's size and follows `SIGWINCH` on the controlling one.
+Over HTTP, the attach body carries `window`, and the HTTP client posts later
+sizes to `POST /operations/{operationId}/window`.
 
-Tests: a local resize test (`SIGWINCH` with a new size on the test PTY; the
-script's `stty size` follows); `TestCLI_httpFarTerminal` from
-`http-client-raw` (no echoed passphrase, `size:24 80`); a remote resize
-test; the endpoint rejects a non-terminal fd, an unattached fd, and a
-caller who is not the creator.
+Tests: `Window.Set` wakes every reader and `Get` returns the newest size;
+`Process` opens a PTY at the group's window, and a later size signals a
+script trapping `WINCH`; `OpenTerminals` reads a terminal's size; the
+attach records its window; a pending window changes the opening size and a
+started one wakes the run; the endpoint rejects a
+pipe, an unattached fd, another creator's operation, and an unknown one;
+`TestCLI_httpFarTerminal` from `http-client-raw` (no echoed passphrase,
+`size:24 80`); `TestCLI_resizeReachesTheScript` locally and over HTTP.
 
-**4. Docs.** [http-api.md](http-api.md) and [plan-terminal.md](plan-terminal.md)
-describe the relay as it is, including that `tty` is sent by the CLI and that
-no window is on the wire. The attach `window` field and
-`POST /operations/{operationId}/window` are written into the API doc when
-step 3 lands.
+**4. Done. Docs.** [http-api.md](http-api.md) and
+[plan-terminal.md](plan-terminal.md) describe the relay, `tty` sent by the
+CLI, the attach `window` field, and the window endpoint.
 
-`http-client-raw` is not merged. Step 3 takes its wire field, docs, and e2e
-test; its raw-mode code is superseded by step 2.
+`http-client-raw` is not merged. Step 3 took its wire field and e2e test;
+its raw-mode code is superseded by step 2.
 
 ---
 
@@ -230,10 +239,10 @@ test; its raw-mode code is superseded by step 2.
 ## References
 
 - `internal/command/command.go`, `relay_linux.go`: `Process`, the relay
-- `internal/command/terminals_linux.go`: CLI terminal streams, `SIGTSTP`
-- `internal/command/group.go`: `FileGroup`, `GroupFiles`
+- `internal/command/terminals_linux.go`: CLI terminal streams, `SIGTSTP`,
+  `SIGWINCH`
+- `internal/command/group.go`: `FileGroup`, `Size`, `Window`, `GroupFiles`
 - `internal/server/controller.go`, `operation_entry.go`, `operations.go`,
   `upgrade.go`: attach handler, attachments, upgrade
 - `internal/client/attach.go`, `runner.go`: attach streams
 - `internal/cli/cli.go`: `operate`, `interruptContext`
-- Branch `http-client-raw`: attach `window` field, `TestCLI_httpFarTerminal`

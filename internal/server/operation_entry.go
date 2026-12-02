@@ -90,7 +90,12 @@ func (e *operationEntry) fileGroups() command.FileGroups {
 			continue
 		}
 		seen[att] = struct{}{}
-		groups = append(groups, command.FileGroup{Fds: att.fds, Mode: att.mode, File: att.conn})
+		groups = append(groups, command.FileGroup{
+			Fds:    att.fds,
+			Mode:   att.mode,
+			File:   att.conn,
+			Window: att.window,
+		})
 	}
 	return groups
 }
@@ -125,11 +130,13 @@ func (e *operationEntry) wait(ctx context.Context, d time.Duration) {
 
 // attachment is one open file for one or more descriptors: the connection
 // that carries it, and what the process does with it. Process gives the
-// script a pipe or terminal for the connection.
+// script a pipe or terminal for the connection. window is a terminal's
+// size, and nil for a pipe.
 type attachment struct {
-	fds  []int
-	mode command.FileMode
-	conn net.Conn
+	fds    []int
+	mode   command.FileMode
+	conn   net.Conn
+	window *command.Window
 }
 
 func (e *operationEntry) closeAttachments() {
@@ -148,7 +155,8 @@ func (e *operationEntry) conflict() error {
 
 // attach checks the claim, then takes a connection as the file for these
 // descriptors. Each descriptor once, and only one ctty. Pending only.
-func (e *operationEntry) attach(principal string, fds []int, mode command.FileMode, take func() (upgrade, error)) (upgrade, error) {
+func (e *operationEntry) attach(principal string, request AttachRequest, take func() (upgrade, error)) (upgrade, error) {
+	fds, mode := request.Fds, request.Mode
 	if e.createdBy() != principal {
 		return upgrade{}, NewErrorResponse(http.StatusForbidden, fmt.Errorf("operation not created by this principal"))
 	}
@@ -172,6 +180,9 @@ func (e *operationEntry) attach(principal string, fds []int, mode command.FileMo
 		return upgrade{}, err
 	}
 	att := &attachment{fds: fds, mode: mode, conn: u.Conn}
+	if mode.Terminal() {
+		att.window = command.NewWindow(request.Window)
+	}
 	if e.byFd == nil {
 		e.byFd = make(map[int]*attachment)
 	}
@@ -182,6 +193,27 @@ func (e *operationEntry) attach(principal string, fds []int, mode command.FileMo
 		e.ctty = fds[0]
 	}
 	return u, nil
+}
+
+// resize gives the terminal attached at fd a new size, before or after the
+// run starts.
+func (e *operationEntry) resize(fd int, size command.Size) error {
+	switch e.state {
+	case operationClosed:
+		return errNoOperation
+	case operationPending, operationStarted:
+	default:
+		return e.conflict()
+	}
+	att := e.byFd[fd]
+	if att == nil {
+		return NewErrorResponse(http.StatusConflict, fmt.Errorf("fd %d is not attached", fd))
+	}
+	if !att.mode.Terminal() {
+		return NewErrorResponse(http.StatusConflict, fmt.Errorf("fd %d is not a terminal", fd))
+	}
+	att.window.Set(size)
+	return nil
 }
 
 // start moves pending to started. Descriptors that were not attached stay

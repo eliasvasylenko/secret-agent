@@ -22,10 +22,13 @@ type relay struct {
 	script []*os.File
 	here   []*os.File
 	output sync.WaitGroup
+	// resizing follows each terminal's size until stop is closed.
+	resizing sync.WaitGroup
+	stop     chan struct{}
 }
 
 func openRelay(groups FileGroups) (*relay, error) {
-	h := &relay{files: Files{Tty: NoTty}}
+	h := &relay{files: Files{Tty: NoTty}, stop: make(chan struct{})}
 	for _, group := range groups {
 		if err := h.open(group); err != nil {
 			h.close()
@@ -76,6 +79,11 @@ func (h *relay) copy(group FileGroup) (*os.File, error) {
 			return nil, err
 		}
 		h.keep(slave, master)
+		if group.Window != nil {
+			if err := h.follow(master, group.Window); err != nil {
+				return nil, err
+			}
+		}
 		go func() { _, _ = io.Copy(master, src) }()
 		h.copyOutput(src, master)
 		return slave, nil
@@ -108,6 +116,29 @@ func (h *relay) keep(script, here *os.File) {
 	h.here = append(h.here, here)
 }
 
+// follow sets master to window's size, and to each size after that until
+// the relay closes.
+func (h *relay) follow(master *os.File, window *Window) error {
+	size, changed := window.Get()
+	if err := setWindow(master, size); err != nil {
+		return err
+	}
+	h.resizing.Add(1)
+	go func() {
+		defer h.resizing.Done()
+		for {
+			select {
+			case <-changed:
+			case <-h.stop:
+				return
+			}
+			size, changed = window.Get()
+			_ = setWindow(master, size)
+		}
+	}()
+	return nil
+}
+
 func (h *relay) copyOutput(dst io.Writer, src *os.File) {
 	h.output.Add(1)
 	go func() {
@@ -121,6 +152,8 @@ func (h *relay) copyOutput(dst io.Writer, src *os.File) {
 // it closes the masters and pipes, which hangs up the leftover and
 // unblocks the copy.
 func (h *relay) close() {
+	close(h.stop)
+	h.resizing.Wait()
 	// The relay's copies of the script's ends. Output ends once the script
 	// and its children have closed theirs too.
 	for _, f := range h.script {

@@ -3,6 +3,7 @@
 package command
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -69,6 +70,64 @@ func TestProcess_cttyOnAnotherDescriptor(t *testing.T) {
 	groups = append(groups, FileGroup{Fds: []int{3}, Mode: Ctty, File: stream})
 	if err := cmd.Process(context.Background(), groups, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProcess_terminalOpensAtWindow(t *testing.T) {
+	stream, _, output := pipeStream(t)
+	cmd := New(`stty size`, nil, "")
+	groups := FileGroups{{Fds: []int{0, 1, 2}, Mode: Tty, File: stream, Window: NewWindow(Size{Rows: 24, Cols: 80})}}
+	if err := cmd.Process(context.Background(), groups, nil); err != nil {
+		t.Fatal(err)
+	}
+	if out := output(); !strings.Contains(out, "24 80") {
+		t.Fatalf("output = %q, want 24 80", out)
+	}
+}
+
+// Setting the size on the master is what signals the script: Process
+// never sends SIGWINCH itself.
+func TestProcess_resizeSignalsTheScript(t *testing.T) {
+	stream, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = stream.Close()
+		_ = peer.Close()
+	})
+	lines := make(chan string, 16)
+	go func() {
+		scanner := bufio.NewScanner(peer)
+		for scanner.Scan() {
+			lines <- strings.TrimSuffix(scanner.Text(), "\r")
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	window := NewWindow(Size{Rows: 24, Cols: 80})
+	cmd := New(`trap 'stty size; exit' WINCH; echo ready; while :; do sleep 0.05; done`, nil, "")
+	groups := FileGroups{{Fds: []int{0, 1, 2}, Mode: Ctty, File: stream, Window: window}}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Process(ctx, groups, nil) }()
+
+	waitLine(t, lines, "ready")
+	window.Set(Size{Rows: 30, Cols: 100})
+	waitLine(t, lines, "30 100")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitLine(t *testing.T, lines <-chan string, want string) {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case line := <-lines:
+			if line == want {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("no line %q", want)
+		}
 	}
 }
 

@@ -267,6 +267,87 @@ func TestCLI_httpScriptHasControllingTerminal(t *testing.T) {
 	}
 }
 
+// The CLI's terminal is raw and the script's PTY does echo and line
+// editing, so typed input is not echoed twice, and stty -echo on the far
+// side hides it. The script's PTY opens at the operator's window size.
+func TestCLI_httpFarTerminal(t *testing.T) {
+	dir := t.TempDir()
+	secretsFile, dbFile := writeSecrets(t, dir, map[string]string{
+		"s1": `stty -echo </dev/tty; echo READY >/dev/tty; echo "size:$(stty size </dev/tty)"; read -r p </dev/tty; printf 'got:%s\n' "$p"`,
+	})
+	socket := startServe(t, secretsFile, dbFile)
+	master, slave := openPTY(t)
+	setSize(t, master, 24, 80)
+	run := startOnPTYPair(t, master, slave, []string{"SECRET_AGENT_TEST_CLI=1"}, "-S", secretsFile, "-D", dbFile, "-a", "unix://"+socket, "create", "s1")
+	waitOutput(t, run.out, "READY", 15*time.Second)
+	if _, err := run.master.Write([]byte("secret\n")); err != nil {
+		t.Fatal(err)
+	}
+	status := run.wait(t, 15*time.Second)
+	if status.ExitStatus() != 0 || status.Signaled() {
+		t.Fatalf("http create failed: %v\n%s", status, run.out)
+	}
+	out := run.out.String()
+	if !strings.Contains(out, "size:24 80") {
+		t.Fatalf("window size did not arrive:\n%s", out)
+	}
+	if !strings.Contains(out, "got:secret") {
+		t.Fatalf("passphrase not received:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == "secret" {
+			t.Fatalf("passphrase echoed:\n%s", out)
+		}
+	}
+}
+
+// Resizing the operator's terminal signals the CLI, which sets the new
+// size on the script's PTY, locally and over HTTP. The kernel then
+// signals the script.
+func TestCLI_resizeReachesTheScript(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%v", remote), func(t *testing.T) {
+			dir := t.TempDir()
+			secretsFile, dbFile := writeSecrets(t, dir, map[string]string{
+				"s1": `trap 'echo "resized:$(stty size </dev/tty)"; exit' WINCH; echo "size:$(stty size </dev/tty)"; while :; do sleep 0.05; done`,
+			})
+			args := []string{"-S", secretsFile, "-D", dbFile}
+			if remote {
+				args = append(args, "-a", "unix://"+startServe(t, secretsFile, dbFile))
+			}
+			master, slave := openPTY(t)
+			setSize(t, master, 24, 80)
+			run := startOnPTYPair(t, master, slave, []string{"SECRET_AGENT_TEST_CLI=1"}, append(args, "create", "s1")...)
+			waitOutput(t, run.out, "size:24 80", 15*time.Second)
+			setSize(t, master, 30, 100)
+			waitOutput(t, run.out, "resized:30 100", 15*time.Second)
+			status := run.wait(t, 15*time.Second)
+			if status.ExitStatus() != 0 || status.Signaled() {
+				t.Fatalf("create failed: %v\n%s", status, run.out)
+			}
+		})
+	}
+}
+
+// setSize resizes the terminal master is the PTY master for, as a terminal
+// emulator does when its window changes.
+func setSize(t *testing.T, master *os.File, rows, cols uint16) {
+	t.Helper()
+	conn, err := master.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ioctlErr error
+	if err := conn.Control(func(fd uintptr) {
+		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &unix.Winsize{Row: rows, Col: cols})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ioctlErr != nil {
+		t.Fatal(ioctlErr)
+	}
+}
+
 // serve does not observe the context, so it must keep the default signal handling or
 // `systemctl stop` would hang.
 func TestCLI_serveStopsOnSIGTERM(t *testing.T) {
@@ -334,7 +415,11 @@ func startOnPTY(t *testing.T, args ...string) *ptyRun {
 func startOnPTYEnv(t *testing.T, env []string, args ...string) *ptyRun {
 	t.Helper()
 	master, slave := openPTY(t)
+	return startOnPTYPair(t, master, slave, env, args...)
+}
 
+func startOnPTYPair(t *testing.T, master, slave *os.File, env []string, args ...string) *ptyRun {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], args...)
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave

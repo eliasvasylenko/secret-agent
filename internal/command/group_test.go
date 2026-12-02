@@ -7,6 +7,30 @@ import (
 	"testing"
 )
 
+func TestWindow_setWakesEveryReaderWithTheNewestSize(t *testing.T) {
+	w := NewWindow(Size{Rows: 1, Cols: 1})
+	_, first := w.Get()
+	_, second := w.Get()
+	w.Set(Size{Rows: 2, Cols: 2})
+	w.Set(Size{Rows: 3, Cols: 3})
+	for _, changed := range []<-chan struct{}{first, second} {
+		select {
+		case <-changed:
+		default:
+			t.Fatal("a reader was not woken")
+		}
+	}
+	size, changed := w.Get()
+	if size != (Size{Rows: 3, Cols: 3}) {
+		t.Fatalf("size = %+v, want the newest", size)
+	}
+	select {
+	case <-changed:
+		t.Fatal("the newest size reads as changed")
+	default:
+	}
+}
+
 func TestGroupFiles_sameFileSharesAttach(t *testing.T) {
 	read, out, err := os.Pipe()
 	if err != nil {
